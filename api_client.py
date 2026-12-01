@@ -32,10 +32,6 @@ def make_timestamp() -> int:
 
 
 def build_sign_object(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Replicates Xfe(e) in 6win598 frontend:
-    sort keys alphabetically, exclude empty string/None and excluded keys.
-    """
     filtered: Dict[str, Any] = {}
     for k in sorted(payload.keys()):
         if k in EXCLUDED_SIGN_KEYS:
@@ -47,9 +43,6 @@ def build_sign_object(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def build_signature(payload: Dict[str, Any], secret_key: str = "") -> str:
-    """
-    Computes uppercase MD5 over compact JSON of filtered sorted keys.
-    """
     sign_obj = build_sign_object(payload)
     compact_json = json.dumps(sign_obj, ensure_ascii=False, separators=(",", ":"))
     prefix = os.getenv("SIGNATURE_PREFIX", "")
@@ -69,7 +62,8 @@ class SixLotteryClient:
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
+            self._session = aiohttp.ClientSession(connector=connector)
         return self._session
 
     async def close(self) -> None:
@@ -133,7 +127,7 @@ class SixLotteryClient:
 
         session = await self._get_session()
         url = f"{BASE_URL}/Login"
-        async with session.post(url, json=body, headers=self._headers(with_auth=False), timeout=20) as resp:
+        async with session.post(url, json=body, headers=self._headers(with_auth=False), timeout=10) as resp:
             data = await resp.json(content_type=None)
 
         token = self._extract_token(data)
@@ -166,7 +160,7 @@ class SixLotteryClient:
         body = self._signed_payload({})
         session = await self._get_session()
         url = f"{BASE_URL}/GetBalance"
-        async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=20) as resp:
+        async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=10) as resp:
             data = await resp.json(content_type=None)
 
         amount = self._extract_balance(data)
@@ -198,14 +192,15 @@ class SixLotteryClient:
         body = self._signed_payload({"typeId": type_id})
         session = await self._get_session()
         url = f"{BASE_URL}/GetTRXGameIssue"
-        async with session.post(url, json=body, headers=self._headers(with_auth=bool(self.token)), timeout=20) as resp:
+        async with session.post(url, json=body, headers=self._headers(with_auth=bool(self.token)), timeout=8) as resp:
             data = await resp.json(content_type=None)
 
-        d = data.get("data") if isinstance(data, dict) else None
-        if isinstance(d, dict):
-            for key in ("issueNumber", "issuenumber", "issue", "period"):
-                if d.get(key):
-                    return True, str(d[key]), "OK"
+        if isinstance(data, dict):
+            for container in (data.get("data"), data):
+                if isinstance(container, dict):
+                    for key in ("issueNumber", "issuenumber", "issue", "period"):
+                        if container.get(key):
+                            return True, str(container[key]), "OK"
         return False, "", str(data.get("msg") or data)
 
     async def get_history_list(self, type_id: int = 13, page_size: int = 10) -> List[Dict[str, Any]]:
@@ -216,7 +211,7 @@ class SixLotteryClient:
         })
         session = await self._get_session()
         url = f"{BASE_URL}/GetTRXNoaverageEmerdList"
-        async with session.post(url, json=body, headers=self._headers(with_auth=bool(self.token)), timeout=20) as resp:
+        async with session.post(url, json=body, headers=self._headers(with_auth=bool(self.token)), timeout=8) as resp:
             data = await resp.json(content_type=None)
 
         rows: List[Any] = []
@@ -281,7 +276,7 @@ class SixLotteryClient:
 
         session = await self._get_session()
         url = f"{BASE_URL}/GameTRXBetting"
-        async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=20) as resp:
+        async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=10) as resp:
             data = await resp.json(content_type=None)
 
         code = data.get("code") if isinstance(data, dict) else None
