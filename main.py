@@ -18,13 +18,14 @@ AUTOBET_BOT_TOKEN = (
 SIGNAL_CHANNEL_ID = int(os.getenv("SIGNAL_CHANNEL_ID", "-1005916088541"))
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "6492719468"))
 TYPE_ID = int(os.getenv("GAME_TYPE_ID", "13"))
-POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "3.0"))
+POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.5"))
 PORT = int(os.getenv("PORT", "10000"))
 
 
 class SharedEngine:
     def __init__(self) -> None:
         self.client = SixLotteryClient()
+        self.signal_client = SixLotteryClient()
         self.bankroll = BankrollState()
         self.bankroll.recalculate_blocks(force_reset_to_block1=True)
 
@@ -58,7 +59,7 @@ def format_full_info() -> str:
 
     sig_str = "None"
     if engine.latest_signal:
-        sig_str = f"{engine.latest_signal['p3']} — {engine.latest_signal['code']}"
+        sig_str = f"{engine.latest_signal['p3']}  {engine.latest_signal['code']}"
 
     gate_str = (
         f"2-Win Gate: {b.signal_wins_collected}/2"
@@ -68,8 +69,8 @@ def format_full_info() -> str:
 
     return (
         "BOT INFO\n"
-        "━━━━━━━━━━━━━━━━━━━━\n"
-        f"Mode: {b.mode} | State: {'RUNNING' if engine.autobet_running else 'STOPPED'}\n"
+        "\n"
+        f"Mode: {b.mode} | Auto-Bet: {'RUNNING' if engine.autobet_running else 'STOPPED'} | Signal: 24/7 ON\n"
         f"Account: {engine.logged_in_user or 'Not Logged In'}\n"
         f"Balance: {b.current_balance:,.2f} | Net P/L: {b.session_net_pnl:+,.2f}\n"
         f"Entry Range: Level {b.entry_start} to {b.entry_end}\n"
@@ -170,7 +171,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if pending == "CUSTOM_RANGE":
         engine.pending_input = None
-        cleaned = text.replace("–", "-").replace(" ", "")
+        cleaned = text.replace("", "-").replace(" ", "")
         parts = cleaned.split("-")
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             s_lvl, e_lvl = int(parts[0]), int(parts[1])
@@ -189,7 +190,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             engine.logged_in_user = None
             engine.client.token = None
             engine.autobet_running = False
-            engine.last_status_note = "Logged out."
+            engine.last_status_note = "Logged out. (Signal 24/7 stays ON)"
             await send_short_reply(update, "Logged out.", with_menu=True)
         else:
             engine.pending_input = "LOGIN_USER"
@@ -229,7 +230,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         else:
             engine.autobet_running = False
             engine.active_bet_record = None
-            engine.last_status_note = "Auto-Bet STOPPED."
+            engine.last_status_note = "Auto-Bet STOPPED. (Signal 24/7 stays ON)"
             await send_short_reply(update, "Auto-Bet STOPPED.", with_menu=True)
         return
 
@@ -293,12 +294,27 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await send_short_reply(update, "Menu ready.", with_menu=True)
 
 
+async def resolve_target_issue(completed_issue: str) -> str:
+    """Resolve the active/upcoming issue number to bet or signal on."""
+    try:
+        ok, active_issue, _ = await engine.signal_client.get_game_issue(type_id=TYPE_ID)
+        if ok and active_issue and str(active_issue) != str(completed_issue):
+            return str(active_issue)
+    except Exception:
+        pass
+
+    digits_only = "".join(ch for ch in str(completed_issue) if ch.isdigit())
+    if digits_only:
+        return str(int(digits_only) + 1)
+    return str(completed_issue)
+
+
 async def process_new_result(
-    issue: str,
+    completed_issue: str,
     actual_bs: str,
     signal_app: Application,
 ) -> None:
-    p3 = last_three_digits(issue)
+    completed_p3 = last_three_digits(completed_issue)
 
     if engine.latest_signal is not None:
         prev_side = str(engine.latest_signal["side"])
@@ -308,10 +324,10 @@ async def process_new_result(
         if actual_bs == prev_side:
             await signal_app.bot.send_message(
                 chat_id=SIGNAL_CHANNEL_ID,
-                text=f"WIN — {prev_p3} ({prev_side}{prev_step})",
+                text=f"WIN  {prev_p3} ({prev_side}{prev_step})",
             )
             gate_msg = engine.bankroll.record_signal_win_event()
-            if gate_msg:
+            if gate_msg and engine.autobet_running:
                 engine.last_status_note = gate_msg
 
             engine.current_step = 1
@@ -319,25 +335,27 @@ async def process_new_result(
         else:
             engine.current_step += 1
 
-    if engine.active_bet_record and engine.active_bet_record.get("issue") == issue:
+    if engine.autobet_running and engine.active_bet_record and str(engine.active_bet_record.get("issue")) == str(completed_issue):
         bet_side = str(engine.active_bet_record["side"])
         bet_amt = int(engine.active_bet_record["amount"])
         won = (actual_bs == bet_side)
         outcome_note = engine.bankroll.record_bet_outcome(won=won, bet_amount=bet_amt)
-        engine.last_status_note = f"[{p3}] {outcome_note}"
+        engine.last_status_note = f"[{completed_p3}] {outcome_note}"
         engine.active_bet_record = None
 
+    target_issue = await resolve_target_issue(completed_issue)
+    target_p3 = last_three_digits(target_issue)
     code = f"{engine.current_side}{engine.current_step}"
     engine.latest_signal = {
-        "issue": issue,
-        "p3": p3,
+        "issue": target_issue,
+        "p3": target_p3,
         "side": engine.current_side,
         "step": engine.current_step,
         "code": code,
     }
     await signal_app.bot.send_message(
         chat_id=SIGNAL_CHANNEL_ID,
-        text=f"{p3} — {code}",
+        text=f"{target_p3}  {code}",
     )
 
     if engine.autobet_running:
@@ -345,44 +363,49 @@ async def process_new_result(
         if amt is not None:
             if engine.bankroll.mode == "REAL":
                 ok, resp_msg = await engine.client.place_bet(
-                    issue_number=issue,
+                    issue_number=target_issue,
                     side=engine.current_side,
                     amount=amt,
                     type_id=TYPE_ID,
                 )
                 if ok:
                     engine.active_bet_record = {
-                        "issue": issue,
+                        "issue": target_issue,
                         "side": engine.current_side,
                         "amount": amt,
                     }
-                    engine.last_status_note = f"REAL Bet {engine.current_side} {amt:,} on {p3} (L{engine.current_step})"
+                    engine.last_status_note = f"REAL Bet {engine.current_side} {amt:,} on {target_p3} (L{engine.current_step})"
                 else:
                     engine.last_status_note = f"Bet API error: {resp_msg}"
             else:
                 engine.active_bet_record = {
-                    "issue": issue,
+                    "issue": target_issue,
                     "side": engine.current_side,
                     "amount": amt,
                 }
-                engine.last_status_note = f"VIRTUAL Bet {engine.current_side} {amt:,} on {p3} (L{engine.current_step})"
+                engine.last_status_note = f"VIRTUAL Bet {engine.current_side} {amt:,} on {target_p3} (L{engine.current_step})"
         else:
-            engine.last_status_note = f"{p3} L{engine.current_step}: {reason}"
+            engine.last_status_note = f"{target_p3} L{engine.current_step}: {reason}"
 
 
 async def poll_loop(signal_app: Application) -> None:
     while True:
         try:
-            history = await engine.client.get_history_list(type_id=TYPE_ID, page_size=5)
+            history = await engine.signal_client.get_history_list(type_id=TYPE_ID, page_size=5)
             if history:
                 latest = history[0]
-                issue = str(latest["issue"])
+                completed_issue = str(latest["issue"])
                 bs = str(latest["bs"])
-                if issue and issue != engine.last_processed_issue:
-                    engine.last_processed_issue = issue
-                    await process_new_result(issue=issue, actual_bs=bs, signal_app=signal_app)
+                if completed_issue and completed_issue != engine.last_processed_issue:
+                    engine.last_processed_issue = completed_issue
+                    await process_new_result(
+                        completed_issue=completed_issue,
+                        actual_bs=bs,
+                        signal_app=signal_app,
+                    )
         except Exception as exc:
-            engine.last_status_note = f"Poll error: {exc}"
+            if engine.autobet_running:
+                engine.last_status_note = f"Poll error: {exc}"
 
         await asyncio.sleep(POLL_INTERVAL)
 
@@ -442,6 +465,7 @@ async def run_both_bots() -> None:
         await autobet_app.shutdown()
         await signal_app.shutdown()
         await engine.client.close()
+        await engine.signal_client.close()
         await web_runner.cleanup()
 
 
