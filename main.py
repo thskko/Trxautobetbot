@@ -25,6 +25,13 @@ PORT = int(os.getenv("PORT", "10000"))
 SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
 SIGNAL_PASSWORD = os.getenv("SIGNAL_PASSWORD", "").strip()
 
+# Pure-ASCII Unicode escapes so mobile copy-paste never strips emojis/symbols
+WIN_ICON = "\u2705"
+PARTY_ICON = "\U0001f389"
+FIRE_ICON = "\U0001f525"
+DASH = "\u2014"
+DIVIDER = "\u2501" * 20
+
 
 class ZeroSkipEnsemble:
     """
@@ -352,8 +359,8 @@ def format_full_info() -> str:
     sig_str = "None"
     if engine.latest_signal:
         conf = int(engine.latest_signal.get("confidence", 50))
-        fire = " " if conf >= 75 else ""
-        sig_str = f"{engine.latest_signal['p3']}  {engine.latest_signal['code']}{fire} ({conf}%)"
+        fire = f" {FIRE_ICON}" if conf >= 75 else ""
+        sig_str = f"{engine.latest_signal['p3']} {DASH} {engine.latest_signal['code']}{fire} ({conf}%)"
 
     gate_str = (
         f"2-Win Gate: {b.signal_wins_collected}/2"
@@ -363,7 +370,7 @@ def format_full_info() -> str:
 
     return (
         "BOT INFO\n"
-        "\n"
+        f"{DIVIDER}\n"
         f"Mode: {b.mode} | Auto-Bet: {'RUNNING' if engine.autobet_running else 'STOPPED'}\n"
         f"Signal Bot: {engine.signal_status}\n"
         f"Engine: 6-Model Auto-Weight | Top: {engine.strategy.last_top_engine}\n"
@@ -439,7 +446,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         engine.temp_username = text
         engine.pending_input = "LOGIN_PWD"
         await update.message.reply_text(
-            f"Username: {engine.temp_username}\nPassword ရိုက်ထည့်ပြီး ပို့ပေးပါ:"
+            f"Username: {engine.temp_username}\nPlease enter your Password:"
         )
         return
 
@@ -468,7 +475,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if pending == "CUSTOM_RANGE":
         engine.pending_input = None
-        cleaned = text.replace("", "-").replace(" ", "")
+        cleaned = text.replace("\u2013", "-").replace(" ", "")
         parts = cleaned.split("-")
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             s_lvl, e_lvl = int(parts[0]), int(parts[1])
@@ -493,7 +500,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         else:
             engine.pending_input = "LOGIN_USER"
             await update.message.reply_text(
-                "Username / Phone ရိုက်ထည့်ပြီး ပို့ပေးပါ\nဥပမာ: 959682555335",
+                "Enter Username / Phone (Example: 959682555335):",
                 reply_markup=ReplyKeyboardRemove(),
             )
         return
@@ -515,7 +522,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if text in ("Start", "Stop"):
         if not engine.autobet_running:
             if b.mode == "REAL" and not engine.logged_in_user:
-                await send_short_reply(update, "REAL mode မစတင်မီ Login အရင်ဝင်ပါ။", with_menu=True)
+                await send_short_reply(update, "Please Login before starting REAL mode.", with_menu=True)
                 return
             if b.mode == "REAL":
                 ok, bal, _ = await engine.client.get_balance()
@@ -566,7 +573,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if text == "Custom Range":
         engine.pending_input = "CUSTOM_RANGE"
         await update.message.reply_text(
-            "Level Range ရိုက်ထည့်ပါ (ဥပမာ: 3-5):",
+            "Enter Level Range (Example: 3-5):",
             reply_markup=ReplyKeyboardRemove(),
         )
         return
@@ -629,7 +636,7 @@ async def process_new_result(
             if matched_bs == prev_side:
                 await signal_app.bot.send_message(
                     chat_id=SIGNAL_CHANNEL_ID,
-                    text=f" WIN  {prev_p3} ({prev_side}{prev_step}) ",
+                    text=f"{WIN_ICON} WIN {DASH} {prev_p3} ({prev_side}{prev_step}) {PARTY_ICON}",
                 )
                 gate_msg = engine.bankroll.record_signal_win_event()
                 if gate_msg and engine.autobet_running:
@@ -679,10 +686,10 @@ async def process_new_result(
         "top_engine": top_engine,
     }
 
-    fire_badge = " " if confidence >= 75 else ""
+    fire_badge = f" {FIRE_ICON}" if confidence >= 75 else ""
     await signal_app.bot.send_message(
         chat_id=SIGNAL_CHANNEL_ID,
-        text=f"{target_p3}  {code}{fire_badge}",
+        text=f"{target_p3} {DASH} {code}{fire_badge}",
     )
 
     if engine.autobet_running:
