@@ -7,6 +7,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from api_client import SixLotteryClient
 from bankroll import BankrollState, VIRTUAL_START_BALANCE
+from strategy import ZeroSkipEnsemble
 
 
 SIGNAL_BOT_TOKEN = os.getenv("SIGNAL_BOT_TOKEN", "9204252768:AAGVjbFfPMGM4bBhdSGrD8Kc-Aq2Ba1Vk5g")
@@ -31,6 +32,7 @@ class SharedEngine:
         self.signal_client = SixLotteryClient()
         self.bankroll = BankrollState()
         self.bankroll.recalculate_blocks(force_reset_to_block1=True)
+        self.strategy = ZeroSkipEnsemble(max_history=200)
 
         self.current_side: str = "B"
         self.current_step: int = 1
@@ -49,12 +51,10 @@ class SharedEngine:
         self.signal_client.on_token_updated = self._sync_from_signal_client
 
     def _sync_from_bet_client(self, src: SixLotteryClient) -> None:
-        """Keep signal_client synced if both bots share the same account."""
         if src.username and self.signal_client.username == src.username:
             self.signal_client.apply_token_bundle(src.token, src.refresh_token, src.token_expires_at)
 
     def _sync_from_signal_client(self, src: SixLotteryClient) -> None:
-        """Keep bet client synced if user is logged in with the same account."""
         if src.username and self.logged_in_user == src.username:
             self.client.apply_token_bundle(src.token, src.refresh_token, src.token_expires_at)
 
@@ -76,7 +76,9 @@ def format_full_info() -> str:
 
     sig_str = "None"
     if engine.latest_signal:
-        sig_str = f"{engine.latest_signal['p3']}  {engine.latest_signal['code']}"
+        conf = int(engine.latest_signal.get("confidence", 50))
+        fire = " " if conf >= 75 else ""
+        sig_str = f"{engine.latest_signal['p3']}  {engine.latest_signal['code']}{fire} ({conf}%)"
 
     gate_str = (
         f"2-Win Gate: {b.signal_wins_collected}/2"
@@ -89,6 +91,8 @@ def format_full_info() -> str:
         "\n"
         f"Mode: {b.mode} | Auto-Bet: {'RUNNING' if engine.autobet_running else 'STOPPED'}\n"
         f"Signal Bot: {engine.signal_status}\n"
+        f"Engine: 6-Model Auto-Weight | Top: {engine.strategy.last_top_engine}\n"
+        f"Signal Winrate: {engine.strategy.get_winrate_summary()}\n"
         f"Bet Account: {engine.logged_in_user or 'Not Logged In'}\n"
         f"Balance: {b.current_balance:,.2f} | Net P/L: {b.session_net_pnl:+,.2f}\n"
         f"Entry Range: Level {b.entry_start} to {b.entry_end}\n"
@@ -314,7 +318,6 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def resolve_target_issue(completed_issue: str) -> str:
-    """Resolve the active/upcoming issue number to bet or signal on."""
     try:
         ok, active_issue, _ = await engine.signal_client.get_game_issue(type_id=TYPE_ID)
         if ok and active_issue and str(active_issue) != str(completed_issue):
@@ -330,13 +333,14 @@ async def resolve_target_issue(completed_issue: str) -> str:
 
 async def process_new_result(
     history: List[Dict[str, object]],
+    prev_processed_issue: Optional[str],
     signal_app: Application,
 ) -> None:
     latest = history[0]
     completed_issue = str(latest["issue"])
     history_map = {str(item["issue"]): str(item["bs"]) for item in history}
 
-    # 1. Verify previous signal against its EXACT period result
+    # 1. Verify previous signal against its EXACT period result & update ensemble weights
     if engine.latest_signal is not None:
         prev_issue = str(engine.latest_signal["issue"])
         prev_side = str(engine.latest_signal["side"])
@@ -345,21 +349,33 @@ async def process_new_result(
         matched_bs = history_map.get(prev_issue)
 
         if matched_bs is not None:
+            engine.strategy.update_weights(matched_bs, track_live_stats=True)
+
             if matched_bs == prev_side:
                 await signal_app.bot.send_message(
                     chat_id=SIGNAL_CHANNEL_ID,
-                    text=f"WIN  {prev_p3} ({prev_side}{prev_step})",
+                    text=f" WIN  {prev_p3} ({prev_side}{prev_step}) ",
                 )
                 gate_msg = engine.bankroll.record_signal_win_event()
                 if gate_msg and engine.autobet_running:
                     engine.last_status_note = gate_msg
-
                 engine.current_step = 1
-                engine.current_side = "S" if prev_side == "B" else "B"
             else:
                 engine.current_step += 1
 
-    # 2. Verify active bet against its EXACT period result
+    # 2. Push newly completed digits (oldest -> newest) into the Synthetic Price Curve
+    if not engine.strategy.is_warmed_up:
+        engine.strategy.warmup(list(reversed(history)))
+    else:
+        new_items: List[Dict[str, object]] = []
+        for item in history:
+            if str(item["issue"]) == prev_processed_issue:
+                break
+            new_items.append(item)
+        for item in reversed(new_items):
+            engine.strategy.push_digit(int(item["number"]))
+
+    # 3. Verify active bet against its EXACT period result
     if engine.autobet_running and engine.active_bet_record:
         bet_issue = str(engine.active_bet_record["issue"])
         bet_result_bs = history_map.get(bet_issue)
@@ -371,7 +387,10 @@ async def process_new_result(
             engine.last_status_note = f"[{last_three_digits(bet_issue)}] {outcome_note}"
             engine.active_bet_record = None
 
-    # 3. Generate signal for the next / active issue
+    # 4. Predict next side with Zero-Skip 6-Engine Ensemble (Dynamic Side + Step)
+    next_side, confidence, top_engine = engine.strategy.predict()
+    engine.current_side = next_side
+
     target_issue = await resolve_target_issue(completed_issue)
     target_p3 = last_three_digits(target_issue)
     code = f"{engine.current_side}{engine.current_step}"
@@ -381,10 +400,14 @@ async def process_new_result(
         "side": engine.current_side,
         "step": engine.current_step,
         "code": code,
+        "confidence": confidence,
+        "top_engine": top_engine,
     }
+
+    fire_badge = " " if confidence >= 75 else ""
     await signal_app.bot.send_message(
         chat_id=SIGNAL_CHANNEL_ID,
-        text=f"{target_p3}  {code}",
+        text=f"{target_p3}  {code}{fire_badge}",
     )
 
     if engine.autobet_running:
@@ -433,13 +456,19 @@ async def poll_loop(signal_app: Application) -> None:
                 ok = await engine.signal_client.ensure_authenticated(force=True)
                 engine.signal_status = "24/7 ON (Auto-Auth)" if ok else f"Auth Error: {engine.signal_client.last_error}"
 
-            history = await engine.signal_client.get_history_list(type_id=TYPE_ID, page_size=5)
+            fetch_size = 50 if not engine.strategy.is_warmed_up else 10
+            history = await engine.signal_client.get_history_list(type_id=TYPE_ID, page_size=fetch_size)
             if history:
                 engine.signal_status = "24/7 ON"
                 completed_issue = str(history[0]["issue"])
                 if completed_issue and completed_issue != engine.last_processed_issue:
+                    prev_issue = engine.last_processed_issue
                     engine.last_processed_issue = completed_issue
-                    await process_new_result(history=history, signal_app=signal_app)
+                    await process_new_result(
+                        history=history,
+                        prev_processed_issue=prev_issue,
+                        signal_app=signal_app,
+                    )
             elif engine.signal_client.last_error:
                 engine.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
         except Exception as exc:
