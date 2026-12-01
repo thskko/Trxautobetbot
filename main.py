@@ -462,16 +462,16 @@ def format_full_info() -> str:
     block_lines: List[str] = []
     for idx, steps in enumerate(b.block_steps):
         steps_spaced = " / ".join(f"{x:,}" for x in steps) if steps else "N/A"
-        active_tag = f" {WIN_ICON} *(Active)*" if idx == blk_idx else ""
-        block_lines.append(f"{BRICK_ICON} **B{idx + 1}:** `{steps_spaced}`{active_tag}")
+        active_tag = f" {WIN_ICON} (Active)" if idx == blk_idx else ""
+        block_lines.append(f"{BRICK_ICON} B{idx + 1}: {steps_spaced}{active_tag}")
 
     blocks_block = "\n".join(block_lines)
 
     return (
-        f"{CHART_ICON} **INFO**\n"
-        f"{BOT_ICON} `{b.mode}` ({run_short}) | {ANTENNA_ICON} `Signal: {sig_short}` | {TREND_ICON} `WR: {wr_str} ({top_eng})`\n"
-        f"{MONEY_ICON} `Bal: {b.current_balance:,.2f}` | {CASH_ICON} `P/L: {b.session_net_pnl:+,.2f}` | {BET_ICON} `Tgt: {tgt_str}`\n"
-        f"{PIN_ICON} `Rng: L{b.entry_start}{ENDASH}L{b.entry_end}`\n\n"
+        f"{CHART_ICON} INFO\n"
+        f"{BOT_ICON} {b.mode} ({run_short}) | {ANTENNA_ICON} Signal: {sig_short} | {TREND_ICON} WR: {wr_str} ({top_eng})\n"
+        f"{MONEY_ICON} Bal: {b.current_balance:,.2f} | {CASH_ICON} P/L: {b.session_net_pnl:+,.2f} | {BET_ICON} Tgt: {tgt_str}\n"
+        f"{PIN_ICON} Rng: L{b.entry_start}{ENDASH}L{b.entry_end}\n\n"
         f"{blocks_block}"
     )
 
