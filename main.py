@@ -27,8 +27,17 @@ SIGNAL_PASSWORD = os.getenv("SIGNAL_PASSWORD", "").strip()
 
 # Pure-ASCII Unicode escapes so mobile copy-paste never strips emojis/symbols
 WIN_ICON = "\u2705"
+LOSS_ICON = "\u274c"
 PARTY_ICON = "\U0001f389"
 FIRE_ICON = "\U0001f525"
+BET_ICON = "\U0001f3af"
+MONEY_ICON = "\U0001f4b0"
+BAG_ICON = "\U0001f4bc"
+TROPHY_ICON = "\U0001f3c6"
+WAIT_ICON = "\u23f3"
+PAUSE_ICON = "\u23f8"
+WARN_ICON = "\u26a0\ufe0f"
+BULLET = "\u2022"
 DASH = "\u2014"
 DIVIDER = "\u2501" * 20
 
@@ -323,11 +332,17 @@ class SharedEngine:
         self.signal_status: str = "Starting..."
 
         self.autobet_running: bool = False
+        self.bet_chat_id: int = ADMIN_USER_ID
         self.pending_input: Optional[str] = None
         self.temp_username: str = ""
         self.logged_in_user: Optional[str] = None
         self.active_bet_record: Optional[Dict[str, object]] = None
         self.last_status_note: str = "Ready in VIRTUAL mode."
+
+        # Profit Target (None = OFF, "fixed" or "percent")
+        self.profit_target_type: Optional[str] = None
+        self.profit_target_value: float = 0.0
+        self.session_start_balance: float = self.bankroll.current_balance
 
         self.client.on_token_updated = self._sync_from_bet_client
         self.signal_client.on_token_updated = self._sync_from_signal_client
@@ -340,6 +355,22 @@ class SharedEngine:
         if src.username and self.logged_in_user == src.username:
             self.client.apply_token_bundle(src.token, src.refresh_token, src.token_expires_at)
 
+    def get_profit_target_amount(self) -> Optional[float]:
+        if not self.profit_target_type or self.profit_target_value <= 0:
+            return None
+        if self.profit_target_type == "percent":
+            base = self.session_start_balance if self.session_start_balance > 0 else self.bankroll.current_balance
+            return base * (self.profit_target_value / 100.0)
+        return self.profit_target_value
+
+    def format_target_label(self) -> str:
+        if not self.profit_target_type or self.profit_target_value <= 0:
+            return "Target: OFF"
+        if self.profit_target_type == "percent":
+            val_str = f"{self.profit_target_value:g}"
+            return f"Target: +{val_str}%"
+        return f"Target: +{self.profit_target_value:,.0f}"
+
 
 engine = SharedEngine()
 
@@ -347,6 +378,19 @@ engine = SharedEngine()
 def last_three_digits(issue: str) -> str:
     digits_only = "".join(ch for ch in str(issue) if ch.isdigit())
     return digits_only[-3:] if len(digits_only) >= 3 else digits_only.zfill(3)
+
+
+async def notify_bet_admin(autobet_app: Application, text: str, refresh_menu: bool = False) -> None:
+    if not engine.bet_chat_id:
+        return
+    try:
+        await autobet_app.bot.send_message(
+            chat_id=engine.bet_chat_id,
+            text=text,
+            reply_markup=build_reply_keyboard() if refresh_menu else None,
+        )
+    except Exception as exc:
+        print(f"[BET NOTIFY] Send error: {exc}", flush=True)
 
 
 def format_full_info() -> str:
@@ -368,6 +412,15 @@ def format_full_info() -> str:
         else (f"4-Win Recovery: {b.recovery_wins_collected}/4" if blk_idx in (1, 2) else "Normal")
     )
 
+    target_amt = engine.get_profit_target_amount()
+    if target_amt is not None:
+        if engine.profit_target_type == "percent":
+            target_str = f"+{engine.profit_target_value:g}% (+{target_amt:,.2f})"
+        else:
+            target_str = f"+{target_amt:,.2f}"
+    else:
+        target_str = "OFF"
+
     return (
         "BOT INFO\n"
         f"{DIVIDER}\n"
@@ -377,6 +430,7 @@ def format_full_info() -> str:
         f"Signal Winrate: {engine.strategy.get_winrate_summary()}\n"
         f"Bet Account: {engine.logged_in_user or 'Not Logged In'}\n"
         f"Balance: {b.current_balance:,.2f} | Net P/L: {b.session_net_pnl:+,.2f}\n"
+        f"Profit Target: {target_str}\n"
         f"Entry Range: Level {b.entry_start} to {b.entry_end}\n"
         f"Blocks (1:2:4): {blocks_str}\n"
         f"Active Block: Block {blk_idx + 1} ({gate_str})\n"
@@ -392,13 +446,14 @@ def build_reply_keyboard() -> ReplyKeyboardMarkup:
     run_label = "Stop" if engine.autobet_running else "Start"
     mode_label = "REAL" if b.mode == "VIRTUAL" else "VIRTUAL"
     range_label = f"Range {b.entry_start}-{b.entry_end}"
+    target_label = engine.format_target_label()
 
     keyboard = [
         [KeyboardButton(auth_label), KeyboardButton("Balance")],
         [KeyboardButton(run_label), KeyboardButton(mode_label)],
         [KeyboardButton(range_label), KeyboardButton("Custom Range")],
-        [KeyboardButton("Rebalance"), KeyboardButton("Reset")],
-        [KeyboardButton("Info")],
+        [KeyboardButton(target_label), KeyboardButton("Rebalance")],
+        [KeyboardButton("Reset"), KeyboardButton("Info")],
     ]
     return ReplyKeyboardMarkup(
         keyboard,
@@ -410,6 +465,8 @@ def build_reply_keyboard() -> ReplyKeyboardMarkup:
 async def send_short_reply(update: Update, msg: str, with_menu: bool = True) -> None:
     if not update.message:
         return
+    if update.effective_chat:
+        engine.bet_chat_id = update.effective_chat.id
     await update.message.reply_text(
         text=msg,
         reply_markup=build_reply_keyboard() if with_menu else ReplyKeyboardRemove(),
@@ -437,6 +494,8 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     if ADMIN_USER_ID and update.effective_user and update.effective_user.id != ADMIN_USER_ID:
         return
+    if update.effective_chat:
+        engine.bet_chat_id = update.effective_chat.id
 
     text = update.message.text.strip()
     pending = engine.pending_input
@@ -489,6 +548,56 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await send_short_reply(update, "Invalid format. Example: 3-5", with_menu=True)
         return
 
+    if pending == "PROFIT_TARGET":
+        engine.pending_input = None
+        raw = text.replace(",", "").replace("+", "").strip().lower()
+        if raw in ("0", "off", "none", "disable"):
+            engine.profit_target_type = None
+            engine.profit_target_value = 0.0
+            engine.last_status_note = "Profit Target: OFF"
+            await send_short_reply(update, "Profit Target turned OFF.", with_menu=True)
+            return
+
+        if raw.endswith("%"):
+            try:
+                pct = float(raw[:-1].strip())
+                if pct > 0:
+                    engine.profit_target_type = "percent"
+                    engine.profit_target_value = pct
+                    engine.session_start_balance = b.current_balance
+                    amt = engine.get_profit_target_amount() or 0.0
+                    engine.last_status_note = f"Profit Target: +{pct:g}%"
+                    await send_short_reply(
+                        update,
+                        f"Profit Target set to +{pct:g}% (+{amt:,.2f}).",
+                        with_menu=True,
+                    )
+                    return
+            except ValueError:
+                pass
+        else:
+            try:
+                val = float(raw)
+                if val > 0:
+                    engine.profit_target_type = "fixed"
+                    engine.profit_target_value = val
+                    engine.last_status_note = f"Profit Target: +{val:,.0f}"
+                    await send_short_reply(
+                        update,
+                        f"Profit Target set to +{val:,.2f}.",
+                        with_menu=True,
+                    )
+                    return
+            except ValueError:
+                pass
+
+        await send_short_reply(
+            update,
+            "Invalid format. Enter amount (e.g. 5000), percent (e.g. 10%), or 0 to turn OFF.",
+            with_menu=True,
+        )
+        return
+
     if text in ("Login", "Logout"):
         if engine.logged_in_user:
             engine.logged_in_user = None
@@ -528,10 +637,16 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 ok, bal, _ = await engine.client.get_balance()
                 if ok:
                     b.set_balance(bal)
+            b.session_net_pnl = 0.0
+            engine.session_start_balance = b.current_balance
             b.recalculate_blocks(force_reset_to_block1=True)
             engine.autobet_running = True
             engine.last_status_note = "Auto-Bet STARTED."
-            await send_short_reply(update, f"Auto-Bet STARTED ({b.mode}).", with_menu=True)
+            await send_short_reply(
+                update,
+                f"Auto-Bet STARTED ({b.mode}) | {engine.format_target_label()}.",
+                with_menu=True,
+            )
         else:
             engine.autobet_running = False
             engine.active_bet_record = None
@@ -549,6 +664,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 if ok:
                     b.set_balance(bal)
             b.recalculate_blocks(force_reset_to_block1=True)
+            engine.session_start_balance = b.current_balance
             engine.last_status_note = "Mode: REAL"
             await send_short_reply(update, "Switched to REAL mode.", with_menu=True)
         else:
@@ -556,6 +672,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             if b.virtual_balance <= 0:
                 b.virtual_balance = VIRTUAL_START_BALANCE
             b.recalculate_blocks(force_reset_to_block1=True)
+            engine.session_start_balance = b.current_balance
             engine.last_status_note = "Mode: VIRTUAL"
             await send_short_reply(update, "Switched to VIRTUAL mode (10,000,000).", with_menu=True)
         return
@@ -578,6 +695,17 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
+    if text.startswith("Target:"):
+        engine.pending_input = "PROFIT_TARGET"
+        await update.message.reply_text(
+            "Enter Profit Target:\n"
+            "- Fixed amount (Example: 5000)\n"
+            "- Percentage (Example: 10%)\n"
+            "- Send 0 to turn OFF",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return
+
     if text == "Rebalance":
         b.recalculate_blocks(force_reset_to_block1=False)
         await send_short_reply(update, f"Rebalanced: {' / '.join(str(x) for x in b.blocks)}", with_menu=True)
@@ -588,6 +716,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if b.mode == "VIRTUAL":
             b.virtual_balance = VIRTUAL_START_BALANCE
         b.session_net_pnl = 0.0
+        engine.session_start_balance = b.current_balance
         b.recalculate_blocks(force_reset_to_block1=True)
         await send_short_reply(update, "Reset complete.", with_menu=True)
         return
@@ -617,6 +746,7 @@ async def process_new_result(
     history: List[Dict[str, object]],
     prev_processed_issue: Optional[str],
     signal_app: Application,
+    autobet_app: Application,
 ) -> None:
     latest = history[0]
     completed_issue = str(latest["issue"])
@@ -657,17 +787,43 @@ async def process_new_result(
         for item in reversed(new_items):
             engine.strategy.push_digit(int(item["number"]))
 
-    # 3. Verify active bet against its EXACT period result
+    # 3. Verify active bet against its EXACT period result & send Style 2 outcome alert
     if engine.autobet_running and engine.active_bet_record:
         bet_issue = str(engine.active_bet_record["issue"])
         bet_result_bs = history_map.get(bet_issue)
         if bet_result_bs is not None:
             bet_side = str(engine.active_bet_record["side"])
             bet_amt = int(engine.active_bet_record["amount"])
+            bet_p3 = last_three_digits(bet_issue)
             won = (bet_result_bs == bet_side)
+
+            prev_pnl = engine.bankroll.session_net_pnl
             outcome_note = engine.bankroll.record_bet_outcome(won=won, bet_amount=bet_amt)
-            engine.last_status_note = f"[{last_three_digits(bet_issue)}] {outcome_note}"
+            bet_pnl = engine.bankroll.session_net_pnl - prev_pnl
+            engine.last_status_note = f"[{bet_p3}] {outcome_note}"
             engine.active_bet_record = None
+
+            res_icon = WIN_ICON if won else LOSS_ICON
+            res_word = "WIN" if won else "LOSS"
+            await notify_bet_admin(
+                autobet_app,
+                f"{res_icon} {res_word} [{engine.bankroll.mode}] {BULLET} {bet_p3} (Result: {bet_result_bs}) | {bet_pnl:+,.2f}\n"
+                f"{BAG_ICON} Bal: {engine.bankroll.current_balance:,.2f} | Net P/L: {engine.bankroll.session_net_pnl:+,.2f}",
+            )
+
+            # Check Profit Target (Stop-Win)
+            target_amt = engine.get_profit_target_amount()
+            if target_amt is not None and engine.bankroll.session_net_pnl >= target_amt:
+                engine.autobet_running = False
+                engine.active_bet_record = None
+                engine.last_status_note = f"Profit Target Reached (+{engine.bankroll.session_net_pnl:,.2f}). STOPPED."
+                await notify_bet_admin(
+                    autobet_app,
+                    f"{TROPHY_ICON} PROFIT TARGET REACHED [{engine.bankroll.mode}] {PARTY_ICON}\n"
+                    f"{MONEY_ICON} Net P/L: {engine.bankroll.session_net_pnl:+,.2f} (Target: +{target_amt:,.2f})\n"
+                    f"{BAG_ICON} Balance: {engine.bankroll.current_balance:,.2f} | Auto-Bet: STOPPED",
+                    refresh_menu=True,
+                )
 
     # 4. Predict next side with Zero-Skip 6-Engine Ensemble (Dynamic Side + Step)
     next_side, confidence, top_engine = engine.strategy.predict()
@@ -692,9 +848,13 @@ async def process_new_result(
         text=f"{target_p3} {DASH} {code}{fire_badge}",
     )
 
+    # 5. Place Auto-Bet (if RUNNING) + Style 2 Bet Alert or Level 1-2 / Gate Skip Alert
     if engine.autobet_running:
         amt, reason = engine.bankroll.get_bet_amount_for_signal_level(engine.current_step)
         if amt is not None:
+            side_word = "BIG" if engine.current_side == "B" else "SMALL"
+            blk_num = engine.bankroll.active_block_idx + 1
+
             if engine.bankroll.mode == "REAL":
                 ok, resp_msg = await engine.client.place_bet(
                     issue_number=target_issue,
@@ -707,22 +867,48 @@ async def process_new_result(
                         "issue": target_issue,
                         "side": engine.current_side,
                         "amount": amt,
+                        "step": engine.current_step,
                     }
                     engine.last_status_note = f"REAL Bet {engine.current_side} {amt:,} on {target_p3} (L{engine.current_step})"
+                    await notify_bet_admin(
+                        autobet_app,
+                        f"{BET_ICON} BET [REAL] {BULLET} {target_p3} {DASH} {side_word} (L{engine.current_step})\n"
+                        f"{MONEY_ICON} Amount: {amt:,} | Block {blk_num}",
+                    )
                 else:
                     engine.last_status_note = f"Bet API error: {resp_msg}"
+                    await notify_bet_admin(
+                        autobet_app,
+                        f"{WARN_ICON} BET FAILED [REAL] {BULLET} {target_p3} (L{engine.current_step}) | Error: {resp_msg}",
+                    )
             else:
                 engine.active_bet_record = {
                     "issue": target_issue,
                     "side": engine.current_side,
                     "amount": amt,
+                    "step": engine.current_step,
                 }
                 engine.last_status_note = f"VIRTUAL Bet {engine.current_side} {amt:,} on {target_p3} (L{engine.current_step})"
+                await notify_bet_admin(
+                    autobet_app,
+                    f"{BET_ICON} BET [VIRTUAL] {BULLET} {target_p3} {DASH} {side_word} (L{engine.current_step})\n"
+                    f"{MONEY_ICON} Amount: {amt:,} | Block {blk_num}",
+                )
         else:
             engine.last_status_note = f"{target_p3} L{engine.current_step}: {reason}"
+            if engine.bankroll.waiting_two_wins_for_next_block:
+                await notify_bet_admin(
+                    autobet_app,
+                    f"{PAUSE_ICON} [{engine.bankroll.mode}] {BULLET} {target_p3} {DASH} Gate Waiting ({engine.bankroll.signal_wins_collected}/2 Wins)",
+                )
+            else:
+                await notify_bet_admin(
+                    autobet_app,
+                    f"{WAIT_ICON} [{engine.bankroll.mode}] {BULLET} {target_p3} {DASH} L{engine.current_step} ({engine.current_side}) | Skip ({reason})",
+                )
 
 
-async def poll_loop(signal_app: Application) -> None:
+async def poll_loop(signal_app: Application, autobet_app: Application) -> None:
     if SIGNAL_USERNAME and SIGNAL_PASSWORD:
         engine.signal_client.set_credentials(SIGNAL_USERNAME, SIGNAL_PASSWORD)
         ok, msg = await engine.signal_client.login(SIGNAL_USERNAME, SIGNAL_PASSWORD)
@@ -750,6 +936,7 @@ async def poll_loop(signal_app: Application) -> None:
                         history=history,
                         prev_processed_issue=prev_issue,
                         signal_app=signal_app,
+                        autobet_app=autobet_app,
                     )
             elif engine.signal_client.last_error:
                 engine.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
@@ -801,7 +988,7 @@ async def run_both_bots() -> None:
     await signal_app.updater.start_polling(drop_pending_updates=True)
     await autobet_app.updater.start_polling(drop_pending_updates=True)
 
-    poll_task = asyncio.create_task(poll_loop(signal_app))
+    poll_task = asyncio.create_task(poll_loop(signal_app, autobet_app))
 
     try:
         while True:
