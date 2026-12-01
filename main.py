@@ -1,6 +1,7 @@
 import asyncio
 import os
 from typing import Dict, Optional
+from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -14,6 +15,7 @@ SIGNAL_CHANNEL_ID = int(os.getenv("SIGNAL_CHANNEL_ID", "-1005916088541"))
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "6492719468"))
 TYPE_ID = int(os.getenv("GAME_TYPE_ID", "13"))
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "3.0"))
+PORT = int(os.getenv("PORT", "10000"))
 
 
 class SharedEngine:
@@ -399,7 +401,24 @@ async def poll_loop(signal_app: Application) -> None:
         await asyncio.sleep(POLL_INTERVAL)
 
 
+async def health_handler(request: web.Request) -> web.Response:
+    return web.Response(text="OK")
+
+
+async def start_web_server() -> web.AppRunner:
+    app = web.Application()
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+    return runner
+
+
 async def run_both_bots() -> None:
+    web_runner = await start_web_server()
+
     signal_app = Application.builder().token(SIGNAL_BOT_TOKEN).build()
     autobet_app = Application.builder().token(AUTOBET_BOT_TOKEN).build()
 
@@ -430,6 +449,7 @@ async def run_both_bots() -> None:
         await autobet_app.shutdown()
         await signal_app.shutdown()
         await engine.client.close()
+        await web_runner.cleanup()
 
 
 if __name__ == "__main__":
