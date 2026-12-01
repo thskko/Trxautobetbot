@@ -1,4 +1,6 @@
 import hashlib
+import json
+import os
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -13,6 +15,7 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
 )
 DEFAULT_DEVICE_ID = "4edecdcc93e2ac82ff6a580f1ccf85c3"
+EXCLUDED_SIGN_KEYS = {"signature", "track", "xosoBettingData", "timestamp"}
 
 
 def digit_to_bs(digit: int) -> str:
@@ -28,19 +31,38 @@ def make_timestamp() -> int:
     return int(time.time())
 
 
+def build_sign_object(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Replicates Xfe(e) in 6win598 frontend:
+    sort keys alphabetically, exclude empty string/None and excluded keys.
+    """
+    filtered: Dict[str, Any] = {}
+    for k in sorted(payload.keys()):
+        if k in EXCLUDED_SIGN_KEYS:
+            continue
+        v = payload[k]
+        if v is not None and v != "":
+            filtered[k] = v
+    return filtered
+
+
 def build_signature(payload: Dict[str, Any], secret_key: str = "") -> str:
     """
-    Signature builder hook.
-    Update if 6lotteryapi enforces a specific signature formula/salt.
+    Computes uppercase MD5 over compact JSON of filtered sorted keys.
+    If WK uses a prefix/suffix salt, set SIGNATURE_PREFIX or SIGNATURE_SECRET in Render env.
     """
-    raw_items = "&".join(f"{k}={payload[k]}" for k in sorted(payload.keys()) if k != "signature")
-    base_str = f"{raw_items}{secret_key}" if secret_key else raw_items
-    return hashlib.md5(base_str.encode("utf-8")).hexdigest().upper()
+    sign_obj = build_sign_object(payload)
+    compact_json = json.dumps(sign_obj, ensure_ascii=False, separators=(",", ":"))
+    prefix = os.getenv("SIGNATURE_PREFIX", "")
+    suffix = secret_key or os.getenv("SIGNATURE_SECRET", "")
+    raw_to_hash = f"{prefix}{compact_json}{suffix}"
+    return hashlib.md5(raw_to_hash.encode("utf-8")).hexdigest().upper()
 
 
 class SixLotteryClient:
-    def __init__(self, signature_secret: str = "") -> None:
-        self.signature_secret = signature_secret
+    def __init__(self, signature_secret: Optional[str] = None) -> None:
+        env_secret = os.getenv("SIGNATURE_SECRET", "")
+        self.signature_secret = signature_secret if signature_secret is not None else env_secret
         self.token: Optional[str] = None
         self.username: Optional[str] = None
         self.device_id: str = DEFAULT_DEVICE_ID
@@ -61,6 +83,7 @@ class SixLotteryClient:
             "accept": "application/json, text/plain, */*",
             "accept-language": "en-US,en;q=0.9",
             "ar-origin": ORIGIN,
+            "ar-real-ip": "",
             "content-type": "application/json;charset=UTF-8",
             "origin": ORIGIN,
             "referer": REFERER,
@@ -81,13 +104,13 @@ class SixLotteryClient:
         return headers
 
     def _signed_payload(self, extra: Dict[str, Any]) -> Dict[str, Any]:
-        payload = {
+        payload: Dict[str, Any] = {
             **extra,
             "language": 7,
             "random": make_random_hex(),
-            "timestamp": make_timestamp(),
         }
         payload["signature"] = build_signature(payload, self.signature_secret)
+        payload["timestamp"] = make_timestamp()
         return payload
 
     async def login(self, username: str, password: str, device_id: Optional[str] = None) -> Tuple[bool, str]:
