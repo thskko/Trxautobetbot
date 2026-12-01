@@ -3,7 +3,7 @@ import json
 import os
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import aiohttp
 
 
@@ -56,9 +56,43 @@ class SixLotteryClient:
         env_secret = os.getenv("SIGNATURE_SECRET", "")
         self.signature_secret = signature_secret if signature_secret is not None else env_secret
         self.token: Optional[str] = None
+        self.refresh_token: Optional[str] = None
+        self.token_expires_at: float = 0.0
         self.username: Optional[str] = None
+        self.password: Optional[str] = None
         self.device_id: str = DEFAULT_DEVICE_ID
+        self.last_error: str = ""
+        self._last_relogin_attempt: float = 0.0
         self._session: Optional[aiohttp.ClientSession] = None
+        self.on_token_updated: Optional[Callable[["SixLotteryClient"], None]] = None
+
+    def set_credentials(self, username: str, password: str) -> None:
+        self.username = username.strip()
+        self.password = password
+
+    def apply_token_bundle(
+        self,
+        token: Optional[str],
+        refresh_token: Optional[str],
+        expires_at: float,
+    ) -> None:
+        self.token = token
+        self.refresh_token = refresh_token
+        self.token_expires_at = expires_at
+
+    def clear_auth(self) -> None:
+        self.token = None
+        self.refresh_token = None
+        self.token_expires_at = 0.0
+        self.username = None
+        self.password = None
+
+    def _notify_token_updated(self) -> None:
+        if self.on_token_updated:
+            try:
+                self.on_token_updated(self)
+            except Exception:
+                pass
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -70,7 +104,7 @@ class SixLotteryClient:
         if self._session and not self._session.closed:
             await self._session.close()
 
-    def _headers(self, with_auth: bool = True) -> Dict[str, str]:
+    def _headers(self, auth_token: Optional[str] = None, with_auth: bool = True) -> Dict[str, str]:
         headers = {
             "authority": "6lotteryapi.com",
             "accept": "application/json, text/plain, */*",
@@ -89,9 +123,9 @@ class SixLotteryClient:
             "user-agent": USER_AGENT,
             "x-app-type": "H5",
         }
-        if with_auth and self.token:
-            auth_val = self.token if self.token.startswith("Bearer ") else f"Bearer {self.token}"
-            headers["authorization"] = auth_val
+        chosen = auth_token if auth_token is not None else (self.token if with_auth else "")
+        if with_auth and chosen:
+            headers["authorization"] = chosen if chosen.startswith("Bearer ") else f"Bearer {chosen}"
         else:
             headers["authorization"] = ""
         return headers
@@ -106,8 +140,45 @@ class SixLotteryClient:
         payload["timestamp"] = make_timestamp()
         return payload
 
+    @staticmethod
+    def _extract_token_bundle(data: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], float]:
+        if not isinstance(data, dict):
+            return None, None, 0.0
+        d = data.get("data")
+        token: Optional[str] = None
+        refresh: Optional[str] = None
+        expires_at: float = time.time() + 1500.0
+
+        if isinstance(d, dict):
+            for key in ("token", "accessToken", "tokenCode", "jwtToken", "Authorization"):
+                if d.get(key):
+                    token = str(d[key])
+                    break
+            if d.get("refreshToken"):
+                refresh = str(d["refreshToken"])
+            raw_exp = d.get("expiresIn")
+            if raw_exp is not None:
+                try:
+                    exp_val = float(raw_exp)
+                    if exp_val > 1_000_000_000:
+                        expires_at = exp_val
+                    elif exp_val > 60:
+                        expires_at = time.time() + exp_val
+                except (ValueError, TypeError):
+                    pass
+
+        if not token:
+            for key in ("token", "accessToken", "data"):
+                val = data.get(key)
+                if isinstance(val, str) and len(val) > 20:
+                    token = val
+                    break
+
+        return token, refresh, expires_at
+
     async def login(self, username: str, password: str, device_id: Optional[str] = None) -> Tuple[bool, str]:
         self.username = username.strip()
+        self.password = password
         if device_id:
             self.device_id = device_id.strip()
 
@@ -127,46 +198,116 @@ class SixLotteryClient:
 
         session = await self._get_session()
         url = f"{BASE_URL}/Login"
-        async with session.post(url, json=body, headers=self._headers(with_auth=False), timeout=10) as resp:
+        async with session.post(url, json=body, headers=self._headers(with_auth=False), timeout=12) as resp:
             data = await resp.json(content_type=None)
 
-        token = self._extract_token(data)
+        token, refresh, expires_at = self._extract_token_bundle(data)
         if token:
             self.token = token
+            self.refresh_token = refresh
+            self.token_expires_at = expires_at
+            self.last_error = ""
+            self._notify_token_updated()
             return True, "Login successful."
 
         msg = data.get("msg") or data.get("message") or str(data)
-        return False, f"Login failed: {msg}"
+        self.last_error = f"Login failed: {msg}"
+        return False, self.last_error
+
+    async def refresh_access_token(self) -> bool:
+        if not self.refresh_token:
+            return False
+        try:
+            body = self._signed_payload({})
+            session = await self._get_session()
+            url = f"{BASE_URL}/RefreshToken"
+            async with session.post(
+                url,
+                json=body,
+                headers=self._headers(auth_token=self.refresh_token, with_auth=True),
+                timeout=10,
+            ) as resp:
+                if resp.status != 200:
+                    return False
+                data = await resp.json(content_type=None)
+
+            token, new_refresh, expires_at = self._extract_token_bundle(data)
+            if token:
+                self.token = token
+                if new_refresh:
+                    self.refresh_token = new_refresh
+                self.token_expires_at = expires_at
+                self.last_error = ""
+                self._notify_token_updated()
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def ensure_authenticated(self, force: bool = False) -> bool:
+        now = time.time()
+        needs_refresh = force or (not self.token) or (self.token_expires_at > 0 and now >= self.token_expires_at - 120)
+        if not needs_refresh:
+            return True
+
+        if self.refresh_token and not force:
+            if await self.refresh_access_token():
+                return True
+
+        if self.username and self.password:
+            if force and (now - self._last_relogin_attempt < 20):
+                return bool(self.token)
+            self._last_relogin_attempt = now
+            ok, _ = await self.login(self.username, self.password)
+            return ok
+
+        return bool(self.token)
 
     @staticmethod
-    def _extract_token(data: Dict[str, Any]) -> Optional[str]:
+    def _looks_like_auth_failure(status: int, data: Any) -> bool:
+        if status in (401, 403):
+            return True
         if not isinstance(data, dict):
-            return None
-        d = data.get("data")
-        if isinstance(d, dict):
-            for key in ("token", "accessToken", "tokenCode", "jwtToken", "Authorization"):
-                if d.get(key):
-                    return str(d[key])
-        for key in ("token", "accessToken", "data"):
-            val = data.get(key)
-            if isinstance(val, str) and len(val) > 20:
-                return val
-        return None
+            return False
+        code = data.get("code")
+        if code in (0, 200, "0", "200"):
+            return False
+        msg = str(data.get("msg") or data.get("message") or "").lower()
+        if any(k in msg for k in ("token", "login", "auth", "expire", "unauthor", "session")):
+            return True
+        return data.get("data") is None and code is not None
+
+    async def _post_authed(self, endpoint: str, extra: Dict[str, Any], timeout: int = 10) -> Tuple[int, Any]:
+        await self.ensure_authenticated(force=False)
+        session = await self._get_session()
+        url = f"{BASE_URL}/{endpoint}"
+
+        for attempt in range(2):
+            body = self._signed_payload(extra)
+            async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=timeout) as resp:
+                status = resp.status
+                try:
+                    data = await resp.json(content_type=None)
+                except Exception:
+                    data = {"raw": await resp.text()}
+
+            if attempt == 0 and self._looks_like_auth_failure(status, data):
+                if await self.ensure_authenticated(force=True):
+                    continue
+            return status, data
+
+        return 0, {}
 
     async def get_balance(self) -> Tuple[bool, float, str]:
-        if not self.token:
+        if not self.token and not (self.username and self.password):
             return False, 0.0, "Not logged in."
 
-        body = self._signed_payload({})
-        session = await self._get_session()
-        url = f"{BASE_URL}/GetBalance"
-        async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=10) as resp:
-            data = await resp.json(content_type=None)
-
+        _, data = await self._post_authed("GetBalance", {}, timeout=10)
         amount = self._extract_balance(data)
         if amount is not None:
             return True, amount, "OK"
-        return False, 0.0, str(data.get("msg") or data)
+        msg = str(data.get("msg") or data) if isinstance(data, dict) else str(data)
+        return False, 0.0, msg
 
     @staticmethod
     def _extract_balance(data: Dict[str, Any]) -> Optional[float]:
@@ -189,30 +330,24 @@ class SixLotteryClient:
         return None
 
     async def get_game_issue(self, type_id: int = 13) -> Tuple[bool, str, str]:
-        body = self._signed_payload({"typeId": type_id})
-        session = await self._get_session()
-        url = f"{BASE_URL}/GetTRXGameIssue"
-        async with session.post(url, json=body, headers=self._headers(with_auth=bool(self.token)), timeout=8) as resp:
-            data = await resp.json(content_type=None)
-
+        _, data = await self._post_authed("GetTRXGameIssue", {"typeId": type_id}, timeout=8)
         if isinstance(data, dict):
-            for container in (data.get("data"), data):
+            d1 = data.get("data")
+            d2 = d1.get("data") if isinstance(d1, dict) else None
+            for container in (d2, d1, data):
                 if isinstance(container, dict):
                     for key in ("issueNumber", "issuenumber", "issue", "period"):
                         if container.get(key):
                             return True, str(container[key]), "OK"
-        return False, "", str(data.get("msg") or data)
+        msg = str(data.get("msg") or data) if isinstance(data, dict) else str(data)
+        return False, "", msg
 
     async def get_history_list(self, type_id: int = 13, page_size: int = 10) -> List[Dict[str, Any]]:
-        body = self._signed_payload({
-            "pageSize": page_size,
-            "pageNo": 1,
-            "typeId": type_id,
-        })
-        session = await self._get_session()
-        url = f"{BASE_URL}/GetTRXNoaverageEmerdList"
-        async with session.post(url, json=body, headers=self._headers(with_auth=bool(self.token)), timeout=8) as resp:
-            data = await resp.json(content_type=None)
+        status, data = await self._post_authed(
+            "GetTRXNoaverageEmerdList",
+            {"pageSize": page_size, "pageNo": 1, "typeId": type_id},
+            timeout=8,
+        )
 
         rows: List[Any] = []
         if isinstance(data, dict):
@@ -233,6 +368,12 @@ class SixLotteryClient:
             elif isinstance(data.get("list"), list):
                 rows = data["list"]
 
+        if not rows:
+            msg = data.get("msg") if isinstance(data, dict) else str(data)
+            self.last_error = f"HTTP {status}: {msg or 'empty list'}"
+            return []
+
+        self.last_error = ""
         normalized: List[Dict[str, Any]] = []
         for row in rows:
             if not isinstance(row, dict):
@@ -261,23 +402,22 @@ class SixLotteryClient:
         type_id: int = 13,
         game_type: int = 2,
     ) -> Tuple[bool, str]:
-        if not self.token:
+        if not self.token and not (self.username and self.password):
             return False, "Not logged in."
 
         select_type = 13 if side.upper() == "B" else 14
-        body = self._signed_payload({
-            "typeId": type_id,
-            "issuenumber": str(issue_number),
-            "amount": int(amount),
-            "betCount": int(amount),
-            "gameType": game_type,
-            "selectType": select_type,
-        })
-
-        session = await self._get_session()
-        url = f"{BASE_URL}/GameTRXBetting"
-        async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=10) as resp:
-            data = await resp.json(content_type=None)
+        _, data = await self._post_authed(
+            "GameTRXBetting",
+            {
+                "typeId": type_id,
+                "issuenumber": str(issue_number),
+                "amount": int(amount),
+                "betCount": int(amount),
+                "gameType": game_type,
+                "selectType": select_type,
+            },
+            timeout=10,
+        )
 
         code = data.get("code") if isinstance(data, dict) else None
         msg = str((data.get("msg") or data.get("message") or data)) if isinstance(data, dict) else str(data)
