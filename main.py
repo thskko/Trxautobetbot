@@ -25,6 +25,8 @@ PORT = int(os.getenv("PORT", "10000"))
 SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
 SIGNAL_PASSWORD = os.getenv("SIGNAL_PASSWORD", "").strip()
 
+AUTO_REBALANCE_PCT = 10.0  # Auto-rebalance blocks every +10% growth from base balance
+
 # Pure-ASCII Unicode escapes so mobile copy-paste never strips emojis/symbols
 WIN_ICON = "\u2705"
 LOSS_ICON = "\u274c"
@@ -32,11 +34,19 @@ PARTY_ICON = "\U0001f389"
 FIRE_ICON = "\U0001f525"
 BET_ICON = "\U0001f3af"
 MONEY_ICON = "\U0001f4b0"
+CASH_ICON = "\U0001f4b5"
 BAG_ICON = "\U0001f4bc"
 TROPHY_ICON = "\U0001f3c6"
+CYCLE_ICON = "\U0001f504"
 WAIT_ICON = "\u23f3"
 PAUSE_ICON = "\u23f8"
 WARN_ICON = "\u26a0\ufe0f"
+CHART_ICON = "\U0001f4ca"
+TREND_ICON = "\U0001f4c8"
+BOT_ICON = "\U0001f916"
+ANTENNA_ICON = "\U0001f4e1"
+PIN_ICON = "\U0001f4cd"
+BRICK_ICON = "\U0001f9f1"
 BULLET = "\u2022"
 DASH = "\u2014"
 ENDASH = "\u2013"
@@ -352,6 +362,9 @@ class SharedEngine:
         self.profit_target_value: float = 0.0
         self.session_start_balance: float = self.bankroll.current_balance
 
+        # Base balance reference for +10% Auto-Rebalance
+        self.rebalance_base_balance: float = self.bankroll.current_balance
+
         self.client.on_token_updated = self._sync_from_bet_client
         self.signal_client.on_token_updated = self._sync_from_signal_client
 
@@ -362,6 +375,33 @@ class SharedEngine:
     def _sync_from_signal_client(self, src: SixLotteryClient) -> None:
         if src.username and self.logged_in_user == src.username:
             self.client.apply_token_bundle(src.token, src.refresh_token, src.token_expires_at)
+
+    def reset_rebalance_base(self) -> None:
+        self.rebalance_base_balance = self.bankroll.current_balance
+
+    def check_and_apply_auto_rebalance(self) -> Optional[str]:
+        """
+        Automatically recalculate blocks when current balance grows by >= 10%
+        over rebalance_base_balance (only when safely at step 0).
+        """
+        base = self.rebalance_base_balance
+        cur = self.bankroll.current_balance
+        if base <= 0 or cur <= 0:
+            return None
+        if self.bankroll.block_step_idx != 0 or self.bankroll.waiting_two_wins_for_next_block:
+            return None
+
+        threshold = base * (1.0 + AUTO_REBALANCE_PCT / 100.0)
+        if cur >= threshold:
+            old_blocks = list(self.bankroll.blocks)
+            self.bankroll.recalculate_blocks(force_reset_to_block1=True)
+            self.rebalance_base_balance = cur
+            new_blocks = self.bankroll.blocks
+            b1_steps = "/".join(str(x) for x in self.bankroll.block_steps[0]) if self.bankroll.block_steps else ""
+            if new_blocks != old_blocks:
+                return f"Blocks: {' / '.join(f'{x:,}' for x in new_blocks)} (B1: {b1_steps})"
+            return f"Base updated to {cur:,.2f} (B1: {b1_steps})"
+        return None
 
     def get_profit_target_amount(self) -> Optional[float]:
         if not self.profit_target_type or self.profit_target_value <= 0:
@@ -403,8 +443,6 @@ async def notify_bet_admin(autobet_app: Application, text: str, refresh_menu: bo
 def format_full_info() -> str:
     b = engine.bankroll
     blk_idx = b.active_block_idx
-    steps = b.block_steps[blk_idx] if blk_idx < len(b.block_steps) else []
-    steps_str = "/".join(str(x) for x in steps) if steps else "N/A"
 
     run_short = "RUN" if engine.autobet_running else "STOP"
     sig_short = "ON" if "ON" in engine.signal_status else "OFF"
@@ -421,12 +459,20 @@ def format_full_info() -> str:
     wr_str = engine.strategy.get_winrate_compact()
     top_eng = engine.strategy.last_top_engine
 
+    block_lines: List[str] = []
+    for idx, steps in enumerate(b.block_steps):
+        steps_spaced = " / ".join(f"{x:,}" for x in steps) if steps else "N/A"
+        active_tag = f" {WIN_ICON} *(Active)*" if idx == blk_idx else ""
+        block_lines.append(f"{BRICK_ICON} **B{idx + 1}:** `{steps_spaced}`{active_tag}")
+
+    blocks_block = "\n".join(block_lines)
+
     return (
-        "INFO\n"
-        f"`{b.mode}` ({run_short}) | `Signal: {sig_short}`\n"
-        f"`Bal: {b.current_balance:,.2f}` | `P/L: {b.session_net_pnl:+,.2f}`\n"
-        f"`Tgt: {tgt_str}` | `Rng: L{b.entry_start}{ENDASH}L{b.entry_end}`\n"
-        f"`B{blk_idx + 1}: {steps_str}` | `WR: {wr_str} ({top_eng})`"
+        f"{CHART_ICON} **INFO**\n"
+        f"{BOT_ICON} `{b.mode}` ({run_short}) | {ANTENNA_ICON} `Signal: {sig_short}` | {TREND_ICON} `WR: {wr_str} ({top_eng})`\n"
+        f"{MONEY_ICON} `Bal: {b.current_balance:,.2f}` | {CASH_ICON} `P/L: {b.session_net_pnl:+,.2f}` | {BET_ICON} `Tgt: {tgt_str}`\n"
+        f"{PIN_ICON} `Rng: L{b.entry_start}{ENDASH}L{b.entry_end}`\n\n"
+        f"{blocks_block}"
     )
 
 
@@ -516,6 +562,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 if b.mode == "REAL":
                     b.recalculate_blocks(force_reset_to_block1=True)
             engine.session_start_balance = b.current_balance
+            engine.reset_rebalance_base()
             engine.last_status_note = f"Logged in: {engine.logged_in_user}"
             await send_short_reply(update, f"Login successful ({engine.logged_in_user}).", with_menu=True)
         else:
@@ -630,6 +677,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     b.set_balance(bal)
             b.session_net_pnl = 0.0
             engine.session_start_balance = b.current_balance
+            engine.reset_rebalance_base()
             b.recalculate_blocks(force_reset_to_block1=True)
             engine.autobet_running = True
             engine.last_status_note = "Auto-Bet STARTED."
@@ -656,6 +704,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                     b.set_balance(bal)
             b.recalculate_blocks(force_reset_to_block1=True)
             engine.session_start_balance = b.current_balance
+            engine.reset_rebalance_base()
             engine.last_status_note = "Mode: REAL"
             await send_short_reply(update, "Switched to REAL mode.", with_menu=True)
         else:
@@ -664,6 +713,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 b.virtual_balance = VIRTUAL_START_BALANCE
             b.recalculate_blocks(force_reset_to_block1=True)
             engine.session_start_balance = b.current_balance
+            engine.reset_rebalance_base()
             engine.last_status_note = "Mode: VIRTUAL"
             await send_short_reply(update, "Switched to VIRTUAL mode (10,000,000).", with_menu=True)
         return
@@ -699,6 +749,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if text == "Rebalance":
         b.recalculate_blocks(force_reset_to_block1=False)
+        engine.reset_rebalance_base()
         await send_short_reply(update, f"Rebalanced: {' / '.join(str(x) for x in b.blocks)}", with_menu=True)
         return
 
@@ -708,6 +759,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             b.virtual_balance = VIRTUAL_START_BALANCE
         b.session_net_pnl = 0.0
         engine.session_start_balance = b.current_balance
+        engine.reset_rebalance_base()
         b.recalculate_blocks(force_reset_to_block1=True)
         await send_short_reply(update, "Reset complete.", with_menu=True)
         return
@@ -801,6 +853,17 @@ async def process_new_result(
                 f"{res_icon} {res_word} [{engine.bankroll.mode}] {BULLET} {bet_p3} (Result: {bet_result_bs}) | {bet_pnl:+,.2f}\n"
                 f"{BAG_ICON} Bal: {engine.bankroll.current_balance:,.2f} | Net P/L: {engine.bankroll.session_net_pnl:+,.2f}",
             )
+
+            # Check +10% Auto-Rebalance on win
+            if won:
+                rebal_msg = engine.check_and_apply_auto_rebalance()
+                if rebal_msg:
+                    engine.last_status_note = f"Auto-Rebalanced (+10%): {rebal_msg}"
+                    await notify_bet_admin(
+                        autobet_app,
+                        f"{CYCLE_ICON} AUTO-REBALANCE (+10%) [{engine.bankroll.mode}]\n"
+                        f"{BAG_ICON} Bal: {engine.bankroll.current_balance:,.2f} | {rebal_msg}",
+                    )
 
             # Check Profit Target (Stop-Win)
             target_amt = engine.get_profit_target_amount()
