@@ -10,7 +10,11 @@ from bankroll import BankrollState, VIRTUAL_START_BALANCE
 
 
 SIGNAL_BOT_TOKEN = os.getenv("SIGNAL_BOT_TOKEN", "9204252768:AAGVjbFfPMGM4bBhdSGrD8Kc-Aq2Ba1Vk5g")
-AUTOBET_BOT_TOKEN = os.getenv("AUTOBET_BOT_TOKEN", "9000137926:AAFQi-c7aUyGn_ljfoctYtYw-7FKMwUkmcw")
+AUTOBET_BOT_TOKEN = (
+    os.getenv("AUTO_BET_BOT_TOKEN")
+    or os.getenv("AUTOBET_BOT_TOKEN")
+    or "9000137926:AAFQi-c7aUyGn_ljfoctYtYw-7FKMwUkmcw"
+)
 SIGNAL_CHANNEL_ID = int(os.getenv("SIGNAL_CHANNEL_ID", "-1005916088541"))
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "6492719468"))
 TYPE_ID = int(os.getenv("GAME_TYPE_ID", "13"))
