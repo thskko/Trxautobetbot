@@ -39,7 +39,7 @@ PAUSE_ICON = "\u23f8"
 WARN_ICON = "\u26a0\ufe0f"
 BULLET = "\u2022"
 DASH = "\u2014"
-DIVIDER = "\u2501" * 20
+ENDASH = "\u2013"
 
 
 class ZeroSkipEnsemble:
@@ -316,6 +316,14 @@ class ZeroSkipEnsemble:
         pct = (wins / total) * 100.0
         return f"{pct:.1f}% ({wins}/{total})"
 
+    def get_winrate_compact(self) -> str:
+        if not self.recent_outcomes:
+            return "N/A"
+        wins = sum(1 for x in self.recent_outcomes if x)
+        total = len(self.recent_outcomes)
+        pct = int(round((wins / total) * 100.0))
+        return f"{pct}%"
+
 
 class SharedEngine:
     def __init__(self) -> None:
@@ -367,8 +375,7 @@ class SharedEngine:
         if not self.profit_target_type or self.profit_target_value <= 0:
             return "Target: OFF"
         if self.profit_target_type == "percent":
-            val_str = f"{self.profit_target_value:g}"
-            return f"Target: +{val_str}%"
+            return f"Target: +{self.profit_target_value:g}%"
         return f"Target: +{self.profit_target_value:,.0f}"
 
 
@@ -397,46 +404,29 @@ def format_full_info() -> str:
     b = engine.bankroll
     blk_idx = b.active_block_idx
     steps = b.block_steps[blk_idx] if blk_idx < len(b.block_steps) else []
-    steps_str = " / ".join(str(x) for x in steps) if steps else "N/A"
-    blocks_str = " | ".join(f"B{i+1}:{amt:,}" for i, amt in enumerate(b.blocks))
+    steps_str = "/".join(str(x) for x in steps) if steps else "N/A"
 
-    sig_str = "None"
-    if engine.latest_signal:
-        conf = int(engine.latest_signal.get("confidence", 50))
-        fire = f" {FIRE_ICON}" if conf >= 75 else ""
-        sig_str = f"{engine.latest_signal['p3']} {DASH} {engine.latest_signal['code']}{fire} ({conf}%)"
-
-    gate_str = (
-        f"2-Win Gate: {b.signal_wins_collected}/2"
-        if b.waiting_two_wins_for_next_block
-        else (f"4-Win Recovery: {b.recovery_wins_collected}/4" if blk_idx in (1, 2) else "Normal")
-    )
+    run_short = "RUN" if engine.autobet_running else "STOP"
+    sig_short = "ON" if "ON" in engine.signal_status else "OFF"
 
     target_amt = engine.get_profit_target_amount()
     if target_amt is not None:
         if engine.profit_target_type == "percent":
-            target_str = f"+{engine.profit_target_value:g}% (+{target_amt:,.2f})"
+            tgt_str = f"+{engine.profit_target_value:g}%"
         else:
-            target_str = f"+{target_amt:,.2f}"
+            tgt_str = f"+{target_amt:,.0f}"
     else:
-        target_str = "OFF"
+        tgt_str = "OFF"
+
+    wr_str = engine.strategy.get_winrate_compact()
+    top_eng = engine.strategy.last_top_engine
 
     return (
-        "BOT INFO\n"
-        f"{DIVIDER}\n"
-        f"Mode: {b.mode} | Auto-Bet: {'RUNNING' if engine.autobet_running else 'STOPPED'}\n"
-        f"Signal Bot: {engine.signal_status}\n"
-        f"Engine: 6-Model Auto-Weight | Top: {engine.strategy.last_top_engine}\n"
-        f"Signal Winrate: {engine.strategy.get_winrate_summary()}\n"
-        f"Bet Account: {engine.logged_in_user or 'Not Logged In'}\n"
-        f"Balance: {b.current_balance:,.2f} | Net P/L: {b.session_net_pnl:+,.2f}\n"
-        f"Profit Target: {target_str}\n"
-        f"Entry Range: Level {b.entry_start} to {b.entry_end}\n"
-        f"Blocks (1:2:4): {blocks_str}\n"
-        f"Active Block: Block {blk_idx + 1} ({gate_str})\n"
-        f"Level Steps: {steps_str} (2% fee factored)\n"
-        f"Latest Signal: {sig_str}\n"
-        f"Last Status: {engine.last_status_note}"
+        "INFO\n"
+        f"`{b.mode}` ({run_short}) | `Signal: {sig_short}`\n"
+        f"`Bal: {b.current_balance:,.2f}` | `P/L: {b.session_net_pnl:+,.2f}`\n"
+        f"`Tgt: {tgt_str}` | `Rng: L{b.entry_start}{ENDASH}L{b.entry_end}`\n"
+        f"`B{blk_idx + 1}: {steps_str}` | `WR: {wr_str} ({top_eng})`"
     )
 
 
@@ -525,6 +515,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 b.real_balance = bal
                 if b.mode == "REAL":
                     b.recalculate_blocks(force_reset_to_block1=True)
+            engine.session_start_balance = b.current_balance
             engine.last_status_note = f"Logged in: {engine.logged_in_user}"
             await send_short_reply(update, f"Login successful ({engine.logged_in_user}).", with_menu=True)
         else:
