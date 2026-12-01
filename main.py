@@ -1,6 +1,6 @@
 import asyncio
 import os
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from aiohttp import web
 from telegram import BotCommand, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -21,6 +21,9 @@ TYPE_ID = int(os.getenv("GAME_TYPE_ID", "13"))
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.5"))
 PORT = int(os.getenv("PORT", "10000"))
 
+SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
+SIGNAL_PASSWORD = os.getenv("SIGNAL_PASSWORD", "").strip()
+
 
 class SharedEngine:
     def __init__(self) -> None:
@@ -33,6 +36,7 @@ class SharedEngine:
         self.current_step: int = 1
         self.last_processed_issue: Optional[str] = None
         self.latest_signal: Optional[Dict[str, object]] = None
+        self.signal_status: str = "Starting..."
 
         self.autobet_running: bool = False
         self.pending_input: Optional[str] = None
@@ -40,6 +44,19 @@ class SharedEngine:
         self.logged_in_user: Optional[str] = None
         self.active_bet_record: Optional[Dict[str, object]] = None
         self.last_status_note: str = "Ready in VIRTUAL mode."
+
+        self.client.on_token_updated = self._sync_from_bet_client
+        self.signal_client.on_token_updated = self._sync_from_signal_client
+
+    def _sync_from_bet_client(self, src: SixLotteryClient) -> None:
+        """Keep signal_client synced if both bots share the same account."""
+        if src.username and self.signal_client.username == src.username:
+            self.signal_client.apply_token_bundle(src.token, src.refresh_token, src.token_expires_at)
+
+    def _sync_from_signal_client(self, src: SixLotteryClient) -> None:
+        """Keep bet client synced if user is logged in with the same account."""
+        if src.username and self.logged_in_user == src.username:
+            self.client.apply_token_bundle(src.token, src.refresh_token, src.token_expires_at)
 
 
 engine = SharedEngine()
@@ -70,8 +87,9 @@ def format_full_info() -> str:
     return (
         "BOT INFO\n"
         "\n"
-        f"Mode: {b.mode} | Auto-Bet: {'RUNNING' if engine.autobet_running else 'STOPPED'} | Signal: 24/7 ON\n"
-        f"Account: {engine.logged_in_user or 'Not Logged In'}\n"
+        f"Mode: {b.mode} | Auto-Bet: {'RUNNING' if engine.autobet_running else 'STOPPED'}\n"
+        f"Signal Bot: {engine.signal_status}\n"
+        f"Bet Account: {engine.logged_in_user or 'Not Logged In'}\n"
         f"Balance: {b.current_balance:,.2f} | Net P/L: {b.session_net_pnl:+,.2f}\n"
         f"Entry Range: Level {b.entry_start} to {b.entry_end}\n"
         f"Blocks (1:2:4): {blocks_str}\n"
@@ -188,10 +206,11 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if text in ("Login", "Logout"):
         if engine.logged_in_user:
             engine.logged_in_user = None
-            engine.client.token = None
+            engine.client.clear_auth()
             engine.autobet_running = False
-            engine.last_status_note = "Logged out. (Signal 24/7 stays ON)"
-            await send_short_reply(update, "Logged out.", with_menu=True)
+            engine.active_bet_record = None
+            engine.last_status_note = "Logged out."
+            await send_short_reply(update, "Logged out. (Signal Bot 24/7 stays ON)", with_menu=True)
         else:
             engine.pending_input = "LOGIN_USER"
             await update.message.reply_text(
@@ -230,8 +249,8 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         else:
             engine.autobet_running = False
             engine.active_bet_record = None
-            engine.last_status_note = "Auto-Bet STOPPED. (Signal 24/7 stays ON)"
-            await send_short_reply(update, "Auto-Bet STOPPED.", with_menu=True)
+            engine.last_status_note = "Auto-Bet STOPPED."
+            await send_short_reply(update, "Auto-Bet STOPPED. (Signal Bot 24/7 stays ON)", with_menu=True)
         return
 
     if text in ("REAL", "VIRTUAL"):
@@ -310,39 +329,49 @@ async def resolve_target_issue(completed_issue: str) -> str:
 
 
 async def process_new_result(
-    completed_issue: str,
-    actual_bs: str,
+    history: List[Dict[str, object]],
     signal_app: Application,
 ) -> None:
-    completed_p3 = last_three_digits(completed_issue)
+    latest = history[0]
+    completed_issue = str(latest["issue"])
+    history_map = {str(item["issue"]): str(item["bs"]) for item in history}
 
+    # 1. Verify previous signal against its EXACT period result
     if engine.latest_signal is not None:
+        prev_issue = str(engine.latest_signal["issue"])
         prev_side = str(engine.latest_signal["side"])
         prev_step = int(engine.latest_signal["step"])
         prev_p3 = str(engine.latest_signal["p3"])
+        matched_bs = history_map.get(prev_issue)
 
-        if actual_bs == prev_side:
-            await signal_app.bot.send_message(
-                chat_id=SIGNAL_CHANNEL_ID,
-                text=f"WIN  {prev_p3} ({prev_side}{prev_step})",
-            )
-            gate_msg = engine.bankroll.record_signal_win_event()
-            if gate_msg and engine.autobet_running:
-                engine.last_status_note = gate_msg
+        if matched_bs is not None:
+            if matched_bs == prev_side:
+                await signal_app.bot.send_message(
+                    chat_id=SIGNAL_CHANNEL_ID,
+                    text=f"WIN  {prev_p3} ({prev_side}{prev_step})",
+                )
+                gate_msg = engine.bankroll.record_signal_win_event()
+                if gate_msg and engine.autobet_running:
+                    engine.last_status_note = gate_msg
 
-            engine.current_step = 1
-            engine.current_side = "S" if prev_side == "B" else "B"
-        else:
-            engine.current_step += 1
+                engine.current_step = 1
+                engine.current_side = "S" if prev_side == "B" else "B"
+            else:
+                engine.current_step += 1
 
-    if engine.autobet_running and engine.active_bet_record and str(engine.active_bet_record.get("issue")) == str(completed_issue):
-        bet_side = str(engine.active_bet_record["side"])
-        bet_amt = int(engine.active_bet_record["amount"])
-        won = (actual_bs == bet_side)
-        outcome_note = engine.bankroll.record_bet_outcome(won=won, bet_amount=bet_amt)
-        engine.last_status_note = f"[{completed_p3}] {outcome_note}"
-        engine.active_bet_record = None
+    # 2. Verify active bet against its EXACT period result
+    if engine.autobet_running and engine.active_bet_record:
+        bet_issue = str(engine.active_bet_record["issue"])
+        bet_result_bs = history_map.get(bet_issue)
+        if bet_result_bs is not None:
+            bet_side = str(engine.active_bet_record["side"])
+            bet_amt = int(engine.active_bet_record["amount"])
+            won = (bet_result_bs == bet_side)
+            outcome_note = engine.bankroll.record_bet_outcome(won=won, bet_amount=bet_amt)
+            engine.last_status_note = f"[{last_three_digits(bet_issue)}] {outcome_note}"
+            engine.active_bet_record = None
 
+    # 3. Generate signal for the next / active issue
     target_issue = await resolve_target_issue(completed_issue)
     target_p3 = last_three_digits(target_issue)
     code = f"{engine.current_side}{engine.current_step}"
@@ -389,23 +418,33 @@ async def process_new_result(
 
 
 async def poll_loop(signal_app: Application) -> None:
+    if SIGNAL_USERNAME and SIGNAL_PASSWORD:
+        engine.signal_client.set_credentials(SIGNAL_USERNAME, SIGNAL_PASSWORD)
+        ok, msg = await engine.signal_client.login(SIGNAL_USERNAME, SIGNAL_PASSWORD)
+        engine.signal_status = "24/7 ON (Auto-Auth)" if ok else f"Auth Error: {msg}"
+        print(f"[SIGNAL] Initial login: {engine.signal_status}", flush=True)
+    else:
+        engine.signal_status = "Missing SIGNAL_USERNAME / SIGNAL_PASSWORD in Render Env"
+        print(f"[SIGNAL] {engine.signal_status}", flush=True)
+
     while True:
         try:
+            if not engine.signal_client.token and SIGNAL_USERNAME and SIGNAL_PASSWORD:
+                ok = await engine.signal_client.ensure_authenticated(force=True)
+                engine.signal_status = "24/7 ON (Auto-Auth)" if ok else f"Auth Error: {engine.signal_client.last_error}"
+
             history = await engine.signal_client.get_history_list(type_id=TYPE_ID, page_size=5)
             if history:
-                latest = history[0]
-                completed_issue = str(latest["issue"])
-                bs = str(latest["bs"])
+                engine.signal_status = "24/7 ON"
+                completed_issue = str(history[0]["issue"])
                 if completed_issue and completed_issue != engine.last_processed_issue:
                     engine.last_processed_issue = completed_issue
-                    await process_new_result(
-                        completed_issue=completed_issue,
-                        actual_bs=bs,
-                        signal_app=signal_app,
-                    )
+                    await process_new_result(history=history, signal_app=signal_app)
+            elif engine.signal_client.last_error:
+                engine.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
         except Exception as exc:
-            if engine.autobet_running:
-                engine.last_status_note = f"Poll error: {exc}"
+            engine.signal_status = f"Poll Error: {exc}"
+            print(f"[SIGNAL] Poll exception: {exc}", flush=True)
 
         await asyncio.sleep(POLL_INTERVAL)
 
