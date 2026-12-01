@@ -49,7 +49,7 @@ def last_three_digits(issue: str) -> str:
     return digits_only[-3:] if len(digits_only) >= 3 else digits_only.zfill(3)
 
 
-def format_dashboard() -> str:
+def format_full_info() -> str:
     b = engine.bankroll
     blk_idx = b.active_block_idx
     steps = b.block_steps[blk_idx] if blk_idx < len(b.block_steps) else []
@@ -58,7 +58,7 @@ def format_dashboard() -> str:
 
     sig_str = "None"
     if engine.latest_signal:
-        sig_str = f"{engine.latest_signal['p3']}  {engine.latest_signal['code']}"
+        sig_str = f"{engine.latest_signal['p3']} — {engine.latest_signal['code']}"
 
     gate_str = (
         f"2-Win Gate: {b.signal_wins_collected}/2"
@@ -67,17 +67,17 @@ def format_dashboard() -> str:
     )
 
     return (
-        "6LOTTERY AUTO-BET CONTROL MENU\n"
-        "\n"
-        f" Mode: {b.mode} | State: {'RUNNING' if engine.autobet_running else 'STOPPED'}\n"
-        f" Account: {engine.logged_in_user or 'Not Logged In'}\n"
-        f" Balance: {b.current_balance:,.2f} | Net P/L: {b.session_net_pnl:+,.2f}\n"
-        f" Entry Range: Level {b.entry_start} to {b.entry_end}\n"
-        f" Blocks (1:2:4): {blocks_str}\n"
-        f" Active Block: Block {blk_idx + 1} ({gate_str})\n"
-        f" Level Steps: {steps_str} (2% fee factored)\n"
-        f" Latest Signal: {sig_str}\n"
-        f" Status: {engine.last_status_note}"
+        "BOT INFO\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        f"Mode: {b.mode} | State: {'RUNNING' if engine.autobet_running else 'STOPPED'}\n"
+        f"Account: {engine.logged_in_user or 'Not Logged In'}\n"
+        f"Balance: {b.current_balance:,.2f} | Net P/L: {b.session_net_pnl:+,.2f}\n"
+        f"Entry Range: Level {b.entry_start} to {b.entry_end}\n"
+        f"Blocks (1:2:4): {blocks_str}\n"
+        f"Active Block: Block {blk_idx + 1} ({gate_str})\n"
+        f"Level Steps: {steps_str} (2% fee factored)\n"
+        f"Latest Signal: {sig_str}\n"
+        f"Last Status: {engine.last_status_note}"
     )
 
 
@@ -93,7 +93,7 @@ def build_reply_keyboard() -> ReplyKeyboardMarkup:
         [KeyboardButton(run_label), KeyboardButton(mode_label)],
         [KeyboardButton(range_label), KeyboardButton("Custom Range")],
         [KeyboardButton("Rebalance"), KeyboardButton("Reset")],
-        [KeyboardButton("Refresh")],
+        [KeyboardButton("Info")],
     ]
     return ReplyKeyboardMarkup(
         keyboard,
@@ -102,22 +102,19 @@ def build_reply_keyboard() -> ReplyKeyboardMarkup:
     )
 
 
-async def send_menu(update: Update, header_note: Optional[str] = None, keep_keyboard: bool = True) -> None:
+async def send_short_reply(update: Update, msg: str, with_menu: bool = True) -> None:
     if not update.message:
         return
-    body = format_dashboard()
-    text = f"{header_note}\n\n{body}" if header_note else body
-    markup = build_reply_keyboard() if keep_keyboard else ReplyKeyboardRemove()
     await update.message.reply_text(
-        text=text,
-        reply_markup=markup,
+        text=msg,
+        reply_markup=build_reply_keyboard() if with_menu else ReplyKeyboardRemove(),
     )
 
 
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if ADMIN_USER_ID and update.effective_user and update.effective_user.id != ADMIN_USER_ID:
         return
-    await send_menu(update, "Choose Menu", keep_keyboard=True)
+    await send_short_reply(update, "Menu ready.", with_menu=True)
 
 
 async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -125,7 +122,7 @@ async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if update.message:
         await update.message.reply_text(
-            "Menu closed. Send /menu anytime to open again.",
+            "Menu hidden.",
             reply_markup=ReplyKeyboardRemove(),
         )
 
@@ -144,10 +141,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         engine.temp_username = text
         engine.pending_input = "LOGIN_PWD"
         await update.message.reply_text(
-            "LOGIN FORMAT (Step 2/2)\n"
-            "\n"
-            f"Username: {engine.temp_username}\n"
-            "အခု Password ရိုက်ထည့်ပြီး ပို့ပေးပါ:"
+            f"Username: {engine.temp_username}\nPassword ရိုက်ထည့်ပြီး ပို့ပေးပါ:"
         )
         return
 
@@ -167,15 +161,16 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 b.real_balance = bal
                 if b.mode == "REAL":
                     b.recalculate_blocks(force_reset_to_block1=True)
-            engine.last_status_note = f"Logged in as {engine.logged_in_user}."
+            engine.last_status_note = f"Logged in: {engine.logged_in_user}"
+            await send_short_reply(update, f"Login successful ({engine.logged_in_user}).", with_menu=True)
         else:
             engine.last_status_note = msg
-        await send_menu(update, keep_keyboard=True)
+            await send_short_reply(update, msg, with_menu=True)
         return
 
     if pending == "CUSTOM_RANGE":
         engine.pending_input = None
-        cleaned = text.replace("", "-").replace(" ", "")
+        cleaned = text.replace("–", "-").replace(" ", "")
         parts = cleaned.split("-")
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             s_lvl, e_lvl = int(parts[0]), int(parts[1])
@@ -183,11 +178,10 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 b.entry_start = s_lvl
                 b.entry_end = e_lvl
                 b.recalculate_blocks(force_reset_to_block1=False)
-                engine.last_status_note = f"Custom range set to Level {s_lvl}{e_lvl}."
-                await send_menu(update, keep_keyboard=True)
+                engine.last_status_note = f"Range: Level {s_lvl}-{e_lvl}"
+                await send_short_reply(update, f"Entry range set to Level {s_lvl}-{e_lvl}.", with_menu=True)
                 return
-        engine.last_status_note = "Invalid range. Use format like 3-5."
-        await send_menu(update, keep_keyboard=True)
+        await send_short_reply(update, "Invalid format. Example: 3-5", with_menu=True)
         return
 
     if text in ("Login", "Logout"):
@@ -195,15 +189,12 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             engine.logged_in_user = None
             engine.client.token = None
             engine.autobet_running = False
-            engine.last_status_note = "Logged out & Auto-Bet stopped."
-            await send_menu(update, keep_keyboard=True)
+            engine.last_status_note = "Logged out."
+            await send_short_reply(update, "Logged out.", with_menu=True)
         else:
             engine.pending_input = "LOGIN_USER"
             await update.message.reply_text(
-                "LOGIN FORMAT (Step 1/2)\n"
-                "\n"
-                "Username / Phone ရိုက်ထည့်ပြီး ပို့ပေးပါ\n"
-                "ဥပမာ: 959682555335",
+                "Username / Phone ရိုက်ထည့်ပြီး ပို့ပေးပါ\nဥပမာ: 959682555335",
                 reply_markup=ReplyKeyboardRemove(),
             )
         return
@@ -214,32 +205,32 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             if ok:
                 b.set_balance(bal)
                 b.recalculate_blocks(force_reset_to_block1=False)
-                engine.last_status_note = f"REAL balance synced: {bal:,.2f}"
+                await send_short_reply(update, f"REAL Balance: {bal:,.2f}", with_menu=True)
             else:
-                engine.last_status_note = f"Balance fetch failed: {msg}"
+                await send_short_reply(update, f"Balance error: {msg}", with_menu=True)
         else:
             b.recalculate_blocks(force_reset_to_block1=False)
-            engine.last_status_note = f"VIRTUAL balance: {b.current_balance:,.2f}"
-        await send_menu(update, keep_keyboard=True)
+            await send_short_reply(update, f"VIRTUAL Balance: {b.current_balance:,.2f}", with_menu=True)
         return
 
     if text in ("Start", "Stop"):
         if not engine.autobet_running:
             if b.mode == "REAL" and not engine.logged_in_user:
-                engine.last_status_note = "Please Login first before starting REAL mode."
-            else:
-                if b.mode == "REAL":
-                    ok, bal, _ = await engine.client.get_balance()
-                    if ok:
-                        b.set_balance(bal)
-                b.recalculate_blocks(force_reset_to_block1=True)
-                engine.autobet_running = True
-                engine.last_status_note = "Auto-Bet STARTED."
+                await send_short_reply(update, "REAL mode မစတင်မီ Login အရင်ဝင်ပါ။", with_menu=True)
+                return
+            if b.mode == "REAL":
+                ok, bal, _ = await engine.client.get_balance()
+                if ok:
+                    b.set_balance(bal)
+            b.recalculate_blocks(force_reset_to_block1=True)
+            engine.autobet_running = True
+            engine.last_status_note = "Auto-Bet STARTED."
+            await send_short_reply(update, f"Auto-Bet STARTED ({b.mode}).", with_menu=True)
         else:
             engine.autobet_running = False
             engine.active_bet_record = None
             engine.last_status_note = "Auto-Bet STOPPED."
-        await send_menu(update, keep_keyboard=True)
+            await send_short_reply(update, "Auto-Bet STOPPED.", with_menu=True)
         return
 
     if text in ("REAL", "VIRTUAL"):
@@ -252,14 +243,15 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 if ok:
                     b.set_balance(bal)
             b.recalculate_blocks(force_reset_to_block1=True)
-            engine.last_status_note = "Switched to REAL mode."
+            engine.last_status_note = "Mode: REAL"
+            await send_short_reply(update, "Switched to REAL mode.", with_menu=True)
         else:
             b.mode = "VIRTUAL"
             if b.virtual_balance <= 0:
                 b.virtual_balance = VIRTUAL_START_BALANCE
             b.recalculate_blocks(force_reset_to_block1=True)
-            engine.last_status_note = "Switched to VIRTUAL mode (10,000,000)."
-        await send_menu(update, keep_keyboard=True)
+            engine.last_status_note = "Mode: VIRTUAL"
+            await send_short_reply(update, "Switched to VIRTUAL mode (10,000,000).", with_menu=True)
         return
 
     if text.startswith("Range "):
@@ -268,25 +260,21 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         nxt = presets[(presets.index(cur) + 1) % len(presets)] if cur in presets else (3, 5)
         b.entry_start, b.entry_end = nxt
         b.recalculate_blocks(force_reset_to_block1=False)
-        engine.last_status_note = f"Entry range updated to Level {b.entry_start}{b.entry_end}."
-        await send_menu(update, keep_keyboard=True)
+        engine.last_status_note = f"Range: Level {b.entry_start}-{b.entry_end}"
+        await send_short_reply(update, f"Range changed to Level {b.entry_start}-{b.entry_end}.", with_menu=True)
         return
 
     if text == "Custom Range":
         engine.pending_input = "CUSTOM_RANGE"
         await update.message.reply_text(
-            "CUSTOM RANGE FORMAT\n"
-            "\n"
-            "Level Range ရိုက်ထည့်ပါ\n"
-            "ဥပမာ: 3-5 သို့မဟုတ် 4-7",
+            "Level Range ရိုက်ထည့်ပါ (ဥပမာ: 3-5):",
             reply_markup=ReplyKeyboardRemove(),
         )
         return
 
     if text == "Rebalance":
         b.recalculate_blocks(force_reset_to_block1=False)
-        engine.last_status_note = "Blocks & Level steps re-partitioned manually."
-        await send_menu(update, keep_keyboard=True)
+        await send_short_reply(update, f"Rebalanced: {' / '.join(str(x) for x in b.blocks)}", with_menu=True)
         return
 
     if text == "Reset":
@@ -295,16 +283,14 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             b.virtual_balance = VIRTUAL_START_BALANCE
         b.session_net_pnl = 0.0
         b.recalculate_blocks(force_reset_to_block1=True)
-        engine.last_status_note = "Session & blocks reset."
-        await send_menu(update, keep_keyboard=True)
+        await send_short_reply(update, "Reset complete.", with_menu=True)
         return
 
-    if text == "Refresh":
-        engine.last_status_note = "Dashboard refreshed."
-        await send_menu(update, keep_keyboard=True)
+    if text == "Info":
+        await send_short_reply(update, format_full_info(), with_menu=True)
         return
 
-    await send_menu(update, keep_keyboard=True)
+    await send_short_reply(update, "Menu ready.", with_menu=True)
 
 
 async def process_new_result(
@@ -322,7 +308,7 @@ async def process_new_result(
         if actual_bs == prev_side:
             await signal_app.bot.send_message(
                 chat_id=SIGNAL_CHANNEL_ID,
-                text=f"WIN  {prev_p3} ({prev_side}{prev_step})",
+                text=f"WIN — {prev_p3} ({prev_side}{prev_step})",
             )
             gate_msg = engine.bankroll.record_signal_win_event()
             if gate_msg:
@@ -351,7 +337,7 @@ async def process_new_result(
     }
     await signal_app.bot.send_message(
         chat_id=SIGNAL_CHANNEL_ID,
-        text=f"{p3}  {code}",
+        text=f"{p3} — {code}",
     )
 
     if engine.autobet_running:
