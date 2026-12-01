@@ -49,7 +49,6 @@ def build_sign_object(payload: Dict[str, Any]) -> Dict[str, Any]:
 def build_signature(payload: Dict[str, Any], secret_key: str = "") -> str:
     """
     Computes uppercase MD5 over compact JSON of filtered sorted keys.
-    If WK uses a prefix/suffix salt, set SIGNATURE_PREFIX or SIGNATURE_SECRET in Render env.
     """
     sign_obj = build_sign_object(payload)
     compact_json = json.dumps(sign_obj, ensure_ascii=False, separators=(",", ":"))
@@ -220,11 +219,22 @@ class SixLotteryClient:
         async with session.post(url, json=body, headers=self._headers(with_auth=bool(self.token)), timeout=20) as resp:
             data = await resp.json(content_type=None)
 
-        rows = []
+        rows: List[Any] = []
         if isinstance(data, dict):
-            d = data.get("data")
-            if isinstance(d, dict) and isinstance(d.get("list"), list):
-                rows = d["list"]
+            d1 = data.get("data")
+            if isinstance(d1, dict):
+                if isinstance(d1.get("gameslist"), list):
+                    rows = d1["gameslist"]
+                elif isinstance(d1.get("list"), list):
+                    rows = d1["list"]
+                else:
+                    d2 = d1.get("data")
+                    if isinstance(d2, dict) and isinstance(d2.get("gameslist"), list):
+                        rows = d2["gameslist"]
+                    elif isinstance(d2, dict) and isinstance(d2.get("list"), list):
+                        rows = d2["list"]
+            elif isinstance(data.get("gameslist"), list):
+                rows = data["gameslist"]
             elif isinstance(data.get("list"), list):
                 rows = data["list"]
 
