@@ -2,8 +2,8 @@ import asyncio
 import os
 from typing import Dict, Optional
 from aiohttp import web
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from api_client import SixLotteryClient
 from bankroll import BankrollState, VIRTUAL_START_BALANCE
@@ -81,175 +81,53 @@ def format_dashboard() -> str:
     )
 
 
-def build_menu_keyboard() -> InlineKeyboardMarkup:
+def build_reply_keyboard() -> ReplyKeyboardMarkup:
     b = engine.bankroll
-    login_btn = InlineKeyboardButton(
-        " Logout" if engine.logged_in_user else " Login",
-        callback_data="act_logout" if engine.logged_in_user else "act_login",
-    )
-    start_stop_btn = InlineKeyboardButton(
-        " Stop" if engine.autobet_running else " Start",
-        callback_data="act_toggle_run",
-    )
-    mode_btn = InlineKeyboardButton(
-        " Switch to REAL" if b.mode == "VIRTUAL" else " Switch to VIRTUAL",
-        callback_data="act_toggle_mode",
-    )
-    range_label = f" Range: {b.entry_start}-{b.entry_end}"
+    auth_label = " Logout" if engine.logged_in_user else " Login"
+    run_label = " Stop" if engine.autobet_running else " Start"
+    mode_label = " REAL" if b.mode == "VIRTUAL" else " VIRTUAL"
+    range_label = f" Range {b.entry_start}-{b.entry_end}"
 
-    rows = [
-        [login_btn, InlineKeyboardButton(" Balance", callback_data="act_balance")],
-        [start_stop_btn, mode_btn],
-        [
-            InlineKeyboardButton(range_label, callback_data="act_cycle_range"),
-            InlineKeyboardButton(" Custom Range", callback_data="act_custom_range"),
-        ],
-        [
-            InlineKeyboardButton(" Rebalance Now", callback_data="act_rebalance"),
-            InlineKeyboardButton(" Reset", callback_data="act_reset"),
-        ],
-        [InlineKeyboardButton(" Refresh", callback_data="act_refresh")],
+    keyboard = [
+        [KeyboardButton(auth_label), KeyboardButton(" Balance")],
+        [KeyboardButton(run_label), KeyboardButton(mode_label)],
+        [KeyboardButton(range_label), KeyboardButton(" Custom Range")],
+        [KeyboardButton(" Rebalance"), KeyboardButton(" Reset")],
+        [KeyboardButton(" Refresh")],
     ]
-    return InlineKeyboardMarkup(rows)
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
 
-async def send_or_edit_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = format_dashboard()
-    kb = build_menu_keyboard()
-    if update.callback_query:
-        try:
-            await update.callback_query.edit_message_text(text=text, reply_markup=kb, parse_mode="Markdown")
-        except Exception:
-            await update.callback_query.message.reply_text(text=text, reply_markup=kb, parse_mode="Markdown")
-    elif update.message:
-        await update.message.reply_text(text=text, reply_markup=kb, parse_mode="Markdown")
+async def send_menu(update: Update, header_note: Optional[str] = None) -> None:
+    if not update.message:
+        return
+    body = format_dashboard()
+    text = f"{header_note}\n\n{body}" if header_note else body
+    await update.message.reply_text(
+        text=text,
+        reply_markup=build_reply_keyboard(),
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if ADMIN_USER_ID and update.effective_user and update.effective_user.id != ADMIN_USER_ID:
         return
-    await send_or_edit_menu(update, context)
+    await send_menu(update, "Choose Menu")
 
 
-async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    if not query:
+async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if ADMIN_USER_ID and update.effective_user and update.effective_user.id != ADMIN_USER_ID:
         return
-    if ADMIN_USER_ID and query.from_user and query.from_user.id != ADMIN_USER_ID:
-        await query.answer("Unauthorized", show_alert=True)
-        return
-
-    await query.answer()
-    data = query.data or ""
-    b = engine.bankroll
-
-    if data == "act_login":
-        engine.pending_input = "LOGIN_USER"
-        await query.edit_message_text(
-            text=" **6Lottery Login**\n\nEnter your **Username / Phone** (e.g. `959682555335`):",
-            parse_mode="Markdown",
+    if update.message:
+        await update.message.reply_text(
+            "Menu keyboard hidden. Tap  or send /menu to show again.",
+            reply_markup=ReplyKeyboardRemove(),
         )
-        return
-
-    if data == "act_logout":
-        engine.logged_in_user = None
-        engine.client.token = None
-        engine.autobet_running = False
-        engine.last_status_note = "Logged out & Auto-Bet stopped."
-        await send_or_edit_menu(update, context)
-        return
-
-    if data == "act_balance":
-        if b.mode == "REAL":
-            ok, bal, msg = await engine.client.get_balance()
-            if ok:
-                b.set_balance(bal)
-                b.recalculate_blocks(force_reset_to_block1=False)
-                engine.last_status_note = f"REAL balance synced: {bal:,.2f}"
-            else:
-                engine.last_status_note = f"Balance fetch failed: {msg}"
-        else:
-            b.recalculate_blocks(force_reset_to_block1=False)
-            engine.last_status_note = f"VIRTUAL balance: {b.current_balance:,.2f}"
-        await send_or_edit_menu(update, context)
-        return
-
-    if data == "act_toggle_run":
-        if not engine.autobet_running:
-            if b.mode == "REAL" and not engine.logged_in_user:
-                engine.last_status_note = "Please Login first before starting REAL mode."
-            else:
-                if b.mode == "REAL":
-                    ok, bal, _ = await engine.client.get_balance()
-                    if ok:
-                        b.set_balance(bal)
-                b.recalculate_blocks(force_reset_to_block1=True)
-                engine.autobet_running = True
-                engine.last_status_note = "Auto-Bet STARTED."
-        else:
-            engine.autobet_running = False
-            engine.active_bet_record = None
-            engine.last_status_note = "Auto-Bet STOPPED."
-        await send_or_edit_menu(update, context)
-        return
-
-    if data == "act_toggle_mode":
-        engine.autobet_running = False
-        engine.active_bet_record = None
-        if b.mode == "VIRTUAL":
-            b.mode = "REAL"
-            if engine.logged_in_user:
-                ok, bal, _ = await engine.client.get_balance()
-                if ok:
-                    b.set_balance(bal)
-            b.recalculate_blocks(force_reset_to_block1=True)
-            engine.last_status_note = "Switched to REAL mode."
-        else:
-            b.mode = "VIRTUAL"
-            if b.virtual_balance <= 0:
-                b.virtual_balance = VIRTUAL_START_BALANCE
-            b.recalculate_blocks(force_reset_to_block1=True)
-            engine.last_status_note = "Switched to VIRTUAL mode (10,000,000)."
-        await send_or_edit_menu(update, context)
-        return
-
-    if data == "act_cycle_range":
-        presets = [(3, 5), (4, 6), (3, 6)]
-        cur = (b.entry_start, b.entry_end)
-        nxt = presets[(presets.index(cur) + 1) % len(presets)] if cur in presets else (3, 5)
-        b.entry_start, b.entry_end = nxt
-        b.recalculate_blocks(force_reset_to_block1=False)
-        engine.last_status_note = f"Entry range updated to Level {b.entry_start}{b.entry_end}."
-        await send_or_edit_menu(update, context)
-        return
-
-    if data == "act_custom_range":
-        engine.pending_input = "CUSTOM_RANGE"
-        await query.edit_message_text(
-            text=" **Custom Entry Range**\n\nSend start and end level (e.g. `3-5` or `4-7`):",
-            parse_mode="Markdown",
-        )
-        return
-
-    if data == "act_rebalance":
-        b.recalculate_blocks(force_reset_to_block1=False)
-        engine.last_status_note = "Blocks & Level steps re-partitioned manually."
-        await send_or_edit_menu(update, context)
-        return
-
-    if data == "act_reset":
-        engine.active_bet_record = None
-        if b.mode == "VIRTUAL":
-            b.virtual_balance = VIRTUAL_START_BALANCE
-        b.session_net_pnl = 0.0
-        b.recalculate_blocks(force_reset_to_block1=True)
-        engine.last_status_note = "Session & blocks reset."
-        await send_or_edit_menu(update, context)
-        return
-
-    if data == "act_refresh":
-        engine.last_status_note = "Dashboard refreshed."
-        await send_or_edit_menu(update, context)
 
 
 async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -260,6 +138,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     text = update.message.text.strip()
     pending = engine.pending_input
+    b = engine.bankroll
 
     if pending == "LOGIN_USER":
         engine.temp_username = text
@@ -280,13 +159,13 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             engine.logged_in_user = engine.client.username
             b_ok, bal, _ = await engine.client.get_balance()
             if b_ok:
-                engine.bankroll.real_balance = bal
-                if engine.bankroll.mode == "REAL":
-                    engine.bankroll.recalculate_blocks(force_reset_to_block1=True)
+                b.real_balance = bal
+                if b.mode == "REAL":
+                    b.recalculate_blocks(force_reset_to_block1=True)
             engine.last_status_note = f"Logged in as {engine.logged_in_user}."
         else:
             engine.last_status_note = msg
-        await send_or_edit_menu(update, context)
+        await send_menu(update)
         return
 
     if pending == "CUSTOM_RANGE":
@@ -296,17 +175,126 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
             s_lvl, e_lvl = int(parts[0]), int(parts[1])
             if 1 <= s_lvl <= e_lvl <= 20:
-                engine.bankroll.entry_start = s_lvl
-                engine.bankroll.entry_end = e_lvl
-                engine.bankroll.recalculate_blocks(force_reset_to_block1=False)
+                b.entry_start = s_lvl
+                b.entry_end = e_lvl
+                b.recalculate_blocks(force_reset_to_block1=False)
                 engine.last_status_note = f"Custom range set to Level {s_lvl}{e_lvl}."
-                await send_or_edit_menu(update, context)
+                await send_menu(update)
                 return
         engine.last_status_note = "Invalid range. Use format like 3-5."
-        await send_or_edit_menu(update, context)
+        await send_menu(update)
         return
 
-    await send_or_edit_menu(update, context)
+    # Reply Keyboard button actions
+    if text in (" Login", " Logout"):
+        if engine.logged_in_user:
+            engine.logged_in_user = None
+            engine.client.token = None
+            engine.autobet_running = False
+            engine.last_status_note = "Logged out & Auto-Bet stopped."
+            await send_menu(update)
+        else:
+            engine.pending_input = "LOGIN_USER"
+            await update.message.reply_text(
+                " **6Lottery Login**\n\nEnter your **Username / Phone** (e.g. `959682555335`):",
+                parse_mode="Markdown",
+            )
+        return
+
+    if text == " Balance":
+        if b.mode == "REAL":
+            ok, bal, msg = await engine.client.get_balance()
+            if ok:
+                b.set_balance(bal)
+                b.recalculate_blocks(force_reset_to_block1=False)
+                engine.last_status_note = f"REAL balance synced: {bal:,.2f}"
+            else:
+                engine.last_status_note = f"Balance fetch failed: {msg}"
+        else:
+            b.recalculate_blocks(force_reset_to_block1=False)
+            engine.last_status_note = f"VIRTUAL balance: {b.current_balance:,.2f}"
+        await send_menu(update)
+        return
+
+    if text in (" Start", " Stop"):
+        if not engine.autobet_running:
+            if b.mode == "REAL" and not engine.logged_in_user:
+                engine.last_status_note = "Please Login first before starting REAL mode."
+            else:
+                if b.mode == "REAL":
+                    ok, bal, _ = await engine.client.get_balance()
+                    if ok:
+                        b.set_balance(bal)
+                b.recalculate_blocks(force_reset_to_block1=True)
+                engine.autobet_running = True
+                engine.last_status_note = "Auto-Bet STARTED."
+        else:
+            engine.autobet_running = False
+            engine.active_bet_record = None
+            engine.last_status_note = "Auto-Bet STOPPED."
+        await send_menu(update)
+        return
+
+    if text in (" REAL", " VIRTUAL"):
+        engine.autobet_running = False
+        engine.active_bet_record = None
+        if b.mode == "VIRTUAL":
+            b.mode = "REAL"
+            if engine.logged_in_user:
+                ok, bal, _ = await engine.client.get_balance()
+                if ok:
+                    b.set_balance(bal)
+            b.recalculate_blocks(force_reset_to_block1=True)
+            engine.last_status_note = "Switched to REAL mode."
+        else:
+            b.mode = "VIRTUAL"
+            if b.virtual_balance <= 0:
+                b.virtual_balance = VIRTUAL_START_BALANCE
+            b.recalculate_blocks(force_reset_to_block1=True)
+            engine.last_status_note = "Switched to VIRTUAL mode (10,000,000)."
+        await send_menu(update)
+        return
+
+    if text.startswith(" Range"):
+        presets = [(3, 5), (4, 6), (3, 6)]
+        cur = (b.entry_start, b.entry_end)
+        nxt = presets[(presets.index(cur) + 1) % len(presets)] if cur in presets else (3, 5)
+        b.entry_start, b.entry_end = nxt
+        b.recalculate_blocks(force_reset_to_block1=False)
+        engine.last_status_note = f"Entry range updated to Level {b.entry_start}{b.entry_end}."
+        await send_menu(update)
+        return
+
+    if text == " Custom Range":
+        engine.pending_input = "CUSTOM_RANGE"
+        await update.message.reply_text(
+            " **Custom Entry Range**\n\nSend start and end level (e.g. `3-5` or `4-7`):",
+            parse_mode="Markdown",
+        )
+        return
+
+    if text == " Rebalance":
+        b.recalculate_blocks(force_reset_to_block1=False)
+        engine.last_status_note = "Blocks & Level steps re-partitioned manually."
+        await send_menu(update)
+        return
+
+    if text == " Reset":
+        engine.active_bet_record = None
+        if b.mode == "VIRTUAL":
+            b.virtual_balance = VIRTUAL_START_BALANCE
+        b.session_net_pnl = 0.0
+        b.recalculate_blocks(force_reset_to_block1=True)
+        engine.last_status_note = "Session & blocks reset."
+        await send_menu(update)
+        return
+
+    if text == " Refresh":
+        engine.last_status_note = "Dashboard refreshed."
+        await send_menu(update)
+        return
+
+    await send_menu(update)
 
 
 async def process_new_result(
@@ -428,7 +416,7 @@ async def run_both_bots() -> None:
 
     autobet_app.add_handler(CommandHandler("start", cmd_menu))
     autobet_app.add_handler(CommandHandler("menu", cmd_menu))
-    autobet_app.add_handler(CallbackQueryHandler(on_callback))
+    autobet_app.add_handler(CommandHandler("close", cmd_close))
     autobet_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_input))
 
     await signal_app.initialize()
