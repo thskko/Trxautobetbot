@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -64,6 +65,7 @@ class SixLotteryClient:
         self.last_error: str = ""
         self._last_relogin_attempt: float = 0.0
         self._session: Optional[aiohttp.ClientSession] = None
+        self._bet_lock: asyncio.Lock = asyncio.Lock()
         self.on_token_updated: Optional[Callable[["SixLotteryClient"], None]] = None
 
     def set_credentials(self, username: str, password: str) -> None:
@@ -401,25 +403,33 @@ class SixLotteryClient:
         amount: int,
         type_id: int = 13,
         game_type: int = 2,
+        bet_count: int = 1,
     ) -> Tuple[bool, str]:
         if not self.token and not (self.username and self.password):
             return False, "Not logged in."
 
-        select_type = 13 if side.upper() == "B" else 14
-        _, data = await self._post_authed(
-            "GameTRXBetting",
-            {
+        async with self._bet_lock:
+            await self.ensure_authenticated(force=False)
+            session = await self._get_session()
+            url = f"{BASE_URL}/GameTRXBetting"
+            select_type = 13 if side.upper() == "B" else 14
+
+            body = self._signed_payload({
                 "typeId": type_id,
                 "issuenumber": str(issue_number),
                 "amount": int(amount),
-                "betCount": int(amount),
+                "betCount": int(bet_count),
                 "gameType": game_type,
                 "selectType": select_type,
-            },
-            timeout=10,
-        )
+            })
 
-        code = data.get("code") if isinstance(data, dict) else None
-        msg = str((data.get("msg") or data.get("message") or data)) if isinstance(data, dict) else str(data)
-        ok = code in (0, 200, "0", "200") or "success" in msg.lower()
-        return ok, msg
+            async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=10) as resp:
+                try:
+                    data = await resp.json(content_type=None)
+                except Exception:
+                    data = {"raw": await resp.text()}
+
+            code = data.get("code") if isinstance(data, dict) else None
+            msg = str((data.get("msg") or data.get("message") or data)) if isinstance(data, dict) else str(data)
+            ok = code in (0, 200, "0", "200") or "success" in msg.lower()
+            return ok, msg
