@@ -110,7 +110,10 @@ class SixLotteryClient:
         headers = {
             "Content-Type": "application/json;charset=UTF-8",
             "Accept": "application/json, text/plain, */*",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Origin": "https://6win598.com",
+            "Referer": "https://6win598.com/",
+            "Ar-Origin": "https://6win598.com",
+            "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36",
         }
         if self.token:
             headers["Authorization"] = self.token if self.token.startswith("Bearer ") else f"Bearer {self.token}"
@@ -235,10 +238,11 @@ class SixLotteryClient:
         page_no: int = 1,
         page_size: int = 20,
     ) -> Tuple[bool, List[Dict[str, Any]], str]:
-        endpoints = (
-            "/api/webapi/GetTRXNoaverageEMList" if int(type_id) in (13, 30) else "/api/webapi/GetNoaverageEMList",
-            "/api/webapi/GetNoaverageEMList",
-        )
+        if int(type_id) in (13, 30):
+            endpoints = ("/api/webapi/GetTRXNoaverageEmerdList", "/api/webapi/GetNoaverageEmerdList")
+        else:
+            endpoints = ("/api/webapi/GetNoaverageEmerdList",)
+
         seen_paths = set()
         last_err = ""
 
