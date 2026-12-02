@@ -45,105 +45,71 @@ class BankrollState:
         return int(math.floor(amount / MIN_BET_UNIT) * MIN_BET_UNIT)
 
     @staticmethod
-    def _ceil_hundred(amount: float) -> int:
-        if amount <= 0:
-            return 0
-        return int(math.ceil(amount / MIN_BET_UNIT) * MIN_BET_UNIT)
-
-    def _split_block_ascending(self, block_budget: int, steps_len: int) -> List[int]:
+    def _last_step_fee_bump(raw_last_step: int) -> int:
         """
-        Split a block budget into round hundreds (100-unit) in ascending
-        'low -> medium -> high' order so winning at the final step covers
-        prior losses + 2% fee (1.96x) and leaves net profit when budget allows.
+        Add a clean buffer to the final step to cover the 2% fee of prior steps:
+        < 10,000        -> +100    (400->500, 800->900, 1,600->1,700, 2,800->2,900)
+        10,000 - 99,999 -> +1,000  (31,000->32,000)
+        100,000+        -> +10,000, etc.
         """
-        budget = self._floor_hundred(block_budget)
-        if steps_len <= 0 or budget < MIN_BET_UNIT:
-            return [0 for _ in range(max(1, steps_len))]
+        if raw_last_step <= 0:
+            return MIN_BET_UNIT
+        digits = len(str(int(raw_last_step)))
+        power = max(2, digits - 2)
+        return 10 ** power
 
-        if steps_len == 1:
-            return [budget]
+    def _build_block_steps(self, base_step: int, steps_len: int) -> List[int]:
+        if steps_len <= 0:
+            return [0]
+        if base_step < MIN_BET_UNIT:
+            return [0 for _ in range(steps_len)]
 
-        if steps_len == 2:
-            s1 = max(MIN_BET_UNIT, self._floor_hundred(budget * 0.30))
-            if s1 >= budget:
-                s1 = max(MIN_BET_UNIT, budget - MIN_BET_UNIT)
-            s2 = max(s1 + MIN_BET_UNIT, budget - s1) if budget > s1 + MIN_BET_UNIT else budget
-            if s1 + s2 > budget:
-                s1 = max(MIN_BET_UNIT, self._floor_hundred(budget * 0.35))
-                s2 = max(s1, budget - s1)
-            return [s1, s2]
+        steps = [base_step * (1 << i) for i in range(steps_len)]
+        if steps_len >= 2:
+            steps[-1] += self._last_step_fee_bump(steps[-1])
+        return steps
 
-        # Standard 3-step 'low -> medium -> high' calculation
-        base = max(MIN_BET_UNIT, self._floor_hundred(budget / 8.0))
-        s1 = base
-        s2 = max(s1 + MIN_BET_UNIT, self._floor_hundred(s1 * 2.0))
-        if s2 >= budget:
-            s2 = max(s1, budget - s1)
-
-        prior_loss = s1 + s2
-        if budget > prior_loss:
-            # Minimum final bet needed so final_bet * 1.96 > prior_loss + final_bet
-            # => final_bet * 0.96 > prior_loss => final_bet > prior_loss / 0.96
-            min_profitable_s3 = self._ceil_hundred((prior_loss / 0.96) + 1.0)
-            available_for_s3 = budget - prior_loss
-            if min_profitable_s3 <= available_for_s3:
-                s3 = available_for_s3
-            else:
-                s3 = available_for_s3
-        else:
-            s3 = MIN_BET_UNIT
-
-        out = [s1, s2, s3]
-        # Ensure ascending 'low -> medium -> high' whenever budget permits
-        if len(out) == 3 and out[0] <= out[1] <= out[2]:
-            return out
-
-        # Fallback for tight budgets (e.g., 400 - 700)
-        rem = budget
-        fallback: List[int] = []
-        for idx in range(steps_len):
-            left_steps = steps_len - idx
-            if idx == steps_len - 1:
-                fallback.append(max(0, rem))
-            else:
-                share = self._floor_hundred(rem / float(left_steps * 1.5))
-                share = max(MIN_BET_UNIT, min(share, rem - MIN_BET_UNIT * (left_steps - 1)))
-                if share < MIN_BET_UNIT:
-                    share = 0
-                fallback.append(share)
-                rem = max(0, rem - share)
-
-        for i in range(1, len(fallback)):
-            if fallback[i] < fallback[i - 1] and fallback[i] > 0:
-                fallback[i] = fallback[i - 1]
-        return fallback
-
-    def _compute_blocks_from_balance(self, bal: float) -> List[int]:
+    def _compute_all_block_steps(self, bal: float, steps_len: int) -> List[List[int]]:
         """
-        Split total balance into 1:2:4 blocks in round hundreds (100-unit).
-        If balance grows beyond standard 3-block sizing, Block 3 absorbs the
-        surplus so larger multi-step/high-tier bets scale cleanly.
+        Compute exact 1:2:4 blocks (B1, B2, B3) with x:2x:4x steps inside each block
+        plus the scaled fee bump on the final step, guaranteed to fit within balance
+        whenever balance permits at least the minimum 100-unit base.
         """
         usable = self._floor_hundred(bal)
-        if usable < MIN_BET_UNIT * 3:
-            b1 = usable if usable >= MIN_BET_UNIT else 0
-            return [b1, 0, 0]
+        if steps_len <= 0:
+            steps_len = 1
 
-        b1 = max(MIN_BET_UNIT, self._floor_hundred(usable / 7.0))
-        b2 = max(b1, self._floor_hundred(b1 * 2.0))
-        b3 = max(b2, usable - b1 - b2)
+        if usable < MIN_BET_UNIT:
+            return [[0 for _ in range(steps_len)] for _ in range(3)]
 
-        if b1 + b2 + b3 > usable:
-            b3 = max(0, usable - b1 - b2)
-        return [b1, b2, b3]
+        block_parts = (1 << steps_len) - 1  # 3 steps -> 7 parts per block
+        grand_parts = 7 * block_parts       # 1:2:4 across 3 blocks -> 49 parts total
+
+        base_b1 = max(MIN_BET_UNIT, self._floor_hundred(usable / float(grand_parts)))
+
+        def make_blocks(b1_base: int) -> List[List[int]]:
+            return [
+                self._build_block_steps(b1_base, steps_len),
+                self._build_block_steps(b1_base * 2, steps_len),
+                self._build_block_steps(b1_base * 4, steps_len),
+            ]
+
+        all_steps = make_blocks(base_b1)
+        total_used = sum(sum(s) for s in all_steps)
+
+        while base_b1 > MIN_BET_UNIT and total_used > usable:
+            excess = total_used - usable
+            step_down = max(MIN_BET_UNIT, self._floor_hundred(excess / float(grand_parts)))
+            base_b1 = max(MIN_BET_UNIT, base_b1 - step_down)
+            all_steps = make_blocks(base_b1)
+            total_used = sum(sum(s) for s in all_steps)
+
+        return all_steps
 
     def recalculate_blocks(self, force_reset_to_block1: bool = False) -> None:
         self.step_count = max(1, (self.entry_end - self.entry_start) + 1)
-        self.blocks = self._compute_blocks_from_balance(self.current_balance)
-        self.block_steps = [
-            self._split_block_ascending(blk_amt, self.step_count)
-            for blk_amt in self.blocks
-        ]
+        self.block_steps = self._compute_all_block_steps(self.current_balance, self.step_count)
+        self.blocks = [sum(steps) for steps in self.block_steps]
 
         if force_reset_to_block1:
             self.active_block_idx = 0
