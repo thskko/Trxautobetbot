@@ -53,9 +53,15 @@ class SixLotteryClient:
         self._endpoint_cooldown_until: Dict[str, float] = {}
         self._endpoint_fail_streak: Dict[str, int] = {}
 
+        self.username: str = os.getenv("LOTTERY_USERNAME", "").strip()
+        self.password: str = os.getenv("LOTTERY_PASSWORD", "").strip()
         self.token: str = os.getenv("LOTTERY_TOKEN", "").strip()
         self.user_info: Dict[str, Any] = {}
         self.last_error: str = ""
+
+    def set_credentials(self, username: str, password: str) -> None:
+        self.username = (username or "").strip()
+        self.password = (password or "").strip()
 
     async def get_session(self) -> aiohttp.ClientSession:
         if self._session is not None and not self._session.closed:
@@ -215,14 +221,19 @@ class SixLotteryClient:
 
         return False, {"code": -1, "msg": self.last_error or "Request failed"}, None
 
-    async def login(self, username: str, password: str) -> Tuple[bool, str]:
+    async def login(self, username: Optional[str] = None, password: Optional[str] = None) -> Tuple[bool, str]:
+        u = (username if username is not None else self.username).strip()
+        p = (password if password is not None else self.password).strip()
+        if u or p:
+            self.set_credentials(u, p)
+
         candidates = [
             (
                 "/api/webapi/Login",
                 {
-                    "username": username,
-                    "pwd": password,
-                    "password": password,
+                    "username": u,
+                    "pwd": p,
+                    "password": p,
                     "phonetype": 1,
                     "logintype": "mobile",
                     "random": uuid.uuid4().hex[:16],
@@ -231,9 +242,9 @@ class SixLotteryClient:
             (
                 "/api/webapi/login",
                 {
-                    "mobile": username,
-                    "username": username,
-                    "password": password,
+                    "mobile": u,
+                    "username": u,
+                    "password": p,
                 },
             ),
         ]
