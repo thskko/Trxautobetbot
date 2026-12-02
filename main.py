@@ -36,8 +36,8 @@ AUTOBET_BOT_TOKEN = (
     or "9000137926:AAFQi-c7aUyGn_ljfoctYtYw-7FKMwUkmcw"
 )
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "6492719468"))
-POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "4.0"))
-WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", "4.0"))
+POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "5.0"))
+WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", "5.0"))
 PORT = int(os.getenv("PORT", "10000"))
 
 SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
@@ -1213,16 +1213,16 @@ async def process_new_result(
 def _compute_smart_sleep(stream: GameStreamState, base_interval: float) -> float:
     now = time.time()
     if stream.rate_limit_until > now:
-        return max(3.0, stream.rate_limit_until - now)
+        return max(5.0, stream.rate_limit_until - now)
 
     if stream.last_result_at <= 0:
-        return max(4.5, base_interval)
+        return max(6.0, base_interval)
 
     elapsed = now - stream.last_result_at
     rem = stream.period_sec - elapsed
-    if rem > 8.0:
-        return min(8.0, max(4.0, rem - 6.0))
-    return max(3.0, base_interval)
+    if rem > 9.0:
+        return min(10.0, max(5.0, rem - 6.0))
+    return max(4.0, base_interval)
 
 
 async def poll_game_loop(
@@ -1233,16 +1233,24 @@ async def poll_game_loop(
 ) -> None:
     stream = engine.streams[game_key]
     if game_key == "WINGO":
-        await asyncio.sleep(2.0)
+        await asyncio.sleep(2.5)
 
     while True:
         stream.last_heartbeat = time.time()
         try:
             async def _tick() -> None:
+                now = time.time()
+                if stream.rate_limit_until > now:
+                    return
+
                 async with engine.poll_lock:
                     if not engine.signal_client.token and SIGNAL_USERNAME and SIGNAL_PASSWORD:
                         ok = await engine.signal_client.ensure_authenticated(force=True)
                         if not ok:
+                            if "429" in str(engine.signal_client.last_error):
+                                stream.rate_limit_until = time.time() + 60.0
+                                stream.signal_status = "429 Cooldown (60s)"
+                                return
                             stream.signal_status = f"Auth Error: {engine.signal_client.last_error}"
 
                     fetch_size = 60 if not stream.strategy.is_warmed_up else 10
@@ -1268,8 +1276,8 @@ async def poll_game_loop(
                             autobet_app=autobet_app,
                         )
                 elif "429" in str(engine.signal_client.last_error):
-                    stream.rate_limit_until = time.time() + 35.0
-                    stream.signal_status = "429 Cooldown (35s)"
+                    stream.rate_limit_until = time.time() + 60.0
+                    stream.signal_status = "429 Cooldown (60s)"
                 elif engine.signal_client.last_error:
                     stream.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
 
