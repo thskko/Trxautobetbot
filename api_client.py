@@ -374,15 +374,21 @@ class SixLotteryClient:
                 continue
             issue = str(row.get("issueNumber") or row.get("issuenumber") or row.get("issue") or "")
             raw_num = row.get("number")
+            raw_prem = row.get("premium")
             if raw_num is None:
-                raw_num = row.get("premium") or row.get("result")
+                raw_num = raw_prem or row.get("result")
             if issue and raw_num is not None:
                 try:
                     digit = int(str(raw_num).strip()[-1])
+                    prem_digits = "".join(ch for ch in str(raw_prem or "") if ch.isdigit())
+                    if not prem_digits:
+                        prem_digits = str(digit)
+                    prem_5 = prem_digits[-5:].zfill(5)
                     normalized.append({
                         "issue": issue,
                         "number": digit,
                         "bs": digit_to_bs(digit),
+                        "premium": prem_5,
                     })
                 except (ValueError, IndexError):
                     continue
