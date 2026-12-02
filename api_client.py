@@ -64,6 +64,7 @@ class SixLotteryClient:
         self.password: Optional[str] = None
         self.device_id: str = DEFAULT_DEVICE_ID
         self.last_error: str = ""
+        self.last_status_code: int = 0
         self._last_relogin_attempt: float = 0.0
         self._session: Optional[aiohttp.ClientSession] = None
         self._bet_lock: asyncio.Lock = asyncio.Lock()
@@ -285,6 +286,8 @@ class SixLotteryClient:
     def _looks_like_auth_failure(status: int, data: Any) -> bool:
         if status in (401, 403):
             return True
+        if status == 429:
+            return False
         if not isinstance(data, dict):
             return False
         code = data.get("code")
@@ -313,6 +316,9 @@ class SixLotteryClient:
             except Exception as exc:
                 await self.reset_session()
                 return 0, {"msg": f"Timeout/Net: {exc}"}
+
+            if status == 429:
+                return 429, {"msg": "Rate limited (429)"}
 
             if attempt == 0 and self._looks_like_auth_failure(status, data):
                 if await self.ensure_authenticated(force=True):
@@ -416,18 +422,13 @@ class SixLotteryClient:
 
     async def get_game_issue(self, type_id: int = 13, game_mode: str = "TRX") -> Tuple[bool, str, str]:
         mode = game_mode.upper()
-        endpoints = (
-            ("GetTRXGameIssue", "GetGameIssue")
-            if mode == "TRX"
-            else ("GetGameIssue", "GetTRXGameIssue")
-        )
-        last_msg = ""
-        for ep in endpoints:
-            _, data = await self._post_authed(ep, {"typeId": type_id}, timeout_sec=5.5)
-            issue = self._extract_issue_from_data(data)
-            if issue:
-                return True, issue, "OK"
-            last_msg = str(data.get("msg") or data) if isinstance(data, dict) else str(data)
+        primary_ep = "GetTRXGameIssue" if mode == "TRX" else "GetGameIssue"
+        status, data = await self._post_authed(primary_ep, {"typeId": type_id}, timeout_sec=5.5)
+        self.last_status_code = status
+        issue = self._extract_issue_from_data(data)
+        if issue:
+            return True, issue, "OK"
+        last_msg = str(data.get("msg") or data) if isinstance(data, dict) else str(data)
         return False, "", last_msg
 
     async def get_history_list(
@@ -437,28 +438,25 @@ class SixLotteryClient:
         game_mode: str = "TRX",
     ) -> List[Dict[str, Any]]:
         mode = game_mode.upper()
-        endpoints = (
-            ("GetTRXNoaverageEmerdList", "GetNoaverageEmerdList")
-            if mode == "TRX"
-            else ("GetNoaverageEmerdList", "GetTRXNoaverageEmerdList")
+        primary_ep = "GetTRXNoaverageEmerdList" if mode == "TRX" else "GetNoaverageEmerdList"
+
+        status, data = await self._post_authed(
+            primary_ep,
+            {"pageSize": page_size, "pageNo": 1, "typeId": type_id},
+            timeout_sec=5.5,
         )
-        last_status = 0
-        last_msg = ""
+        self.last_status_code = status
+        if status == 429:
+            self.last_error = "HTTP 429: Rate limit cooldown"
+            return []
 
-        for ep in endpoints:
-            status, data = await self._post_authed(
-                ep,
-                {"pageSize": page_size, "pageNo": 1, "typeId": type_id},
-                timeout_sec=5.5,
-            )
-            last_status = status
-            rows = self._extract_rows_from_data(data)
-            if rows:
-                self.last_error = ""
-                return self._normalize_rows(rows)
-            last_msg = data.get("msg") if isinstance(data, dict) else str(data)
+        rows = self._extract_rows_from_data(data)
+        if rows:
+            self.last_error = ""
+            return self._normalize_rows(rows)
 
-        self.last_error = f"HTTP {last_status}: {last_msg or 'empty list'}"
+        last_msg = data.get("msg") if isinstance(data, dict) else str(data)
+        self.last_error = f"HTTP {status}: {last_msg or 'empty list'}"
         return []
 
     @staticmethod
