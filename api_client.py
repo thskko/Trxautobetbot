@@ -63,13 +63,13 @@ class SixLotteryClient:
         self.username = (username or "").strip()
         self.password = (password or "").strip()
 
-    async def ensure_authenticated(self) -> bool:
-        if self.token:
+    async def ensure_authenticated(self, force: bool = False) -> bool:
+        if self.token and not force:
             return True
         if self.username and self.password:
             ok, _ = await self.login(self.username, self.password)
             return ok
-        return False
+        return bool(self.token)
 
     async def get_session(self) -> aiohttp.ClientSession:
         if self._session is not None and not self._session.closed:
