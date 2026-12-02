@@ -196,6 +196,8 @@ class SixLotteryClient:
             ok, data, err = await self._request_json("POST", path, payload=body, max_retries=0)
             if not ok:
                 last_msg = err
+                if "429" in err:
+                    break
                 continue
 
             code = data.get("code")
@@ -226,6 +228,8 @@ class SixLotteryClient:
 
     async def ensure_authenticated(self, force: bool = False) -> bool:
         if not self.username or not self.password:
+            return False
+        if "429" in str(self.last_error):
             return False
         if not force and self.token and time.time() < self.token_expires_at - 60:
             return True
@@ -294,6 +298,8 @@ class SixLotteryClient:
                 return True, parsed, ""
 
             last_err = err or msg or f"Empty history (code={code})"
+            if "429" in last_err:
+                break
 
         self.last_error = last_err
         return False, [], last_err
