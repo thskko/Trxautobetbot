@@ -403,10 +403,13 @@ class SixLotteryClient:
         amount: int,
         type_id: int = 13,
         game_type: int = 2,
-        bet_count: int = 1,
+        bet_count: Optional[int] = None,
     ) -> Tuple[bool, str]:
         if not self.token and not (self.username and self.password):
             return False, "Not logged in."
+
+        unit_price = max(1, int(os.getenv("BET_UNIT_PRICE", "100")))
+        computed_count = bet_count if bet_count is not None else max(1, int(amount) // unit_price)
 
         async with self._bet_lock:
             await self.ensure_authenticated(force=False)
@@ -418,7 +421,7 @@ class SixLotteryClient:
                 "typeId": type_id,
                 "issuenumber": str(issue_number),
                 "amount": int(amount),
-                "betCount": int(bet_count),
+                "betCount": int(computed_count),
                 "gameType": game_type,
                 "selectType": select_type,
             })
