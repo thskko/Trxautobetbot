@@ -190,7 +190,6 @@ class BankrollState:
         else:
             self.real_balance = max(0.0, self.real_balance - amt)
 
-        self.recovery_wins_collected = 0
         cur_steps = self.block_steps[self.active_block_idx] if self.active_block_idx < len(self.block_steps) else []
         is_last_step_in_range = (self.block_step_idx + 1) >= len(cur_steps)
 
@@ -199,8 +198,10 @@ class BankrollState:
             if self.active_block_idx < len(self.blocks) - 1:
                 self.waiting_two_wins_for_next_block = True
                 self.signal_wins_collected = 0
+                self.recovery_wins_collected = 0
                 return f"LOSS -{amt:,.2f} (Wait 2W)"
             self.active_block_idx = 0
+            self.recovery_wins_collected = 0
             return f"LOSS -{amt:,.2f} (B3 end)"
 
         self.block_step_idx += 1
