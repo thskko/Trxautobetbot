@@ -99,11 +99,6 @@ def _sigmoid(x: float) -> float:
 
 
 class ContextTreeWeighting:
-    """
-    Lightweight Exact Log-Space Context-Tree Weighting (Willems 1995)
-    tuned for Render Free Tier low-CPU non-blocking execution.
-    """
-
     def __init__(self, depth: int = 7, window: int = 120) -> None:
         self.depth = depth
         self.window = window
@@ -179,11 +174,6 @@ class ContextTreeWeighting:
 
 
 class PremiumEchoStateNetwork:
-    """
-    Pure-Python Echo State Reservoir Network with Online Recursive Least Squares (RLS).
-    Processes the full 5-digit `premium` trajectory (e.g. '63677') plus digit deltas.
-    """
-
     def __init__(
         self,
         reservoir_size: int = 20,
@@ -493,20 +483,9 @@ class SharedEngine:
         self.session_start_balance: float = self.bankroll.current_balance
         self.rebalance_base_balance: float = self.bankroll.current_balance
 
-        self.client.on_token_updated = self._sync_from_bet_client
-        self.signal_client.on_token_updated = self._sync_from_signal_client
-
     @property
     def active_stream(self) -> GameStreamState:
         return self.streams[self.active_game]
-
-    def _sync_from_bet_client(self, src: SixLotteryClient) -> None:
-        if src.username and self.signal_client.username == src.username:
-            self.signal_client.apply_token_bundle(src.token, src.refresh_token, src.token_expires_at)
-
-    def _sync_from_signal_client(self, src: SixLotteryClient) -> None:
-        if src.username and self.logged_in_user == src.username:
-            self.client.apply_token_bundle(src.token, src.refresh_token, src.token_expires_at)
 
     def reset_rebalance_base(self) -> None:
         self.rebalance_base_balance = self.bankroll.current_balance
@@ -928,7 +907,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if text in ("Login", "Logout"):
         if engine.logged_in_user:
             engine.logged_in_user = None
-            engine.client.clear_auth()
+            engine.client.token = ""
             engine.autobet_running = False
             engine.active_bet_record = None
             engine.last_status_note = "Logged out."
@@ -1061,7 +1040,6 @@ async def process_new_result(
     history_map = {str(item["issue"]): str(item["bs"]) for item in history}
     is_active_bet_game = (engine.active_game == stream.game_key)
 
-    # 1. Verify previous signal against its EXACT period result & update CTW/ESN meta-weights
     if stream.latest_signal is not None:
         prev_issue = str(stream.latest_signal["issue"])
         prev_side = str(stream.latest_signal["side"])
@@ -1087,7 +1065,6 @@ async def process_new_result(
             else:
                 stream.current_step += 1
 
-    # 2. Push newly completed results (digit + 5-digit premium) oldest -> newest
     if not stream.strategy.is_warmed_up:
         stream.strategy.warmup(list(reversed(history)))
     else:
@@ -1101,7 +1078,6 @@ async def process_new_result(
 
     await asyncio.sleep(0)
 
-    # 3. Verify active bet against its EXACT period result & send outcome alert
     if is_active_bet_game and engine.autobet_running and engine.active_bet_record:
         bet_issue = str(engine.active_bet_record["issue"])
         bet_result_bs = history_map.get(bet_issue)
@@ -1148,7 +1124,6 @@ async def process_new_result(
                     refresh_menu=True,
                 )
 
-    # 4. Predict next side with Universal Info Core (CTW + 5-Digit ESN-RLS)
     next_side, confidence, top_engine = stream.strategy.predict()
     stream.current_side = next_side
 
@@ -1173,7 +1148,6 @@ async def process_new_result(
             text=f"{target_p3} {DASH} {code}{fire_badge}",
         )
 
-    # 5. Place Auto-Bet (if RUNNING and this game is active)
     if is_active_bet_game and engine.autobet_running:
         amt, reason = engine.bankroll.get_bet_amount_for_signal_level(stream.current_step)
         if amt is not None:
@@ -1182,11 +1156,11 @@ async def process_new_result(
 
             if engine.bankroll.mode == "REAL":
                 ok, resp_msg = await engine.client.place_bet(
+                    type_id=stream.type_id,
                     issue_number=target_issue,
                     side=stream.current_side,
                     amount=amt,
-                    type_id=stream.type_id,
-                    game_mode=stream.game_key,
+                    mode="REAL",
                 )
                 if ok:
                     engine.active_bet_record = {
@@ -1237,12 +1211,6 @@ async def process_new_result(
 
 
 def _compute_smart_sleep(stream: GameStreamState, base_interval: float) -> float:
-    """
-    Period-aware polling to avoid HTTP 429 rate limits:
-    - If rate-limited, respect cooldown.
-    - During quiet mid-round seconds, poll gently (4.5s-6.0s).
-    - Near round close (last 7 seconds), poll fast (base_interval) for instant signal.
-    """
     now = time.time()
     if stream.rate_limit_until > now:
         return max(1.0, stream.rate_limit_until - now)
@@ -1278,10 +1246,10 @@ async def poll_game_loop(
                             stream.signal_status = f"Auth Error: {engine.signal_client.last_error}"
 
                     fetch_size = 60 if not stream.strategy.is_warmed_up else 10
-                    history = await engine.signal_client.get_history_list(
+                    _, history, _ = await engine.signal_client.get_history(
                         type_id=stream.type_id,
+                        page_no=1,
                         page_size=fetch_size,
-                        game_mode=stream.game_key,
                     )
                     await asyncio.sleep(0.35)
 
@@ -1299,7 +1267,7 @@ async def poll_game_loop(
                             signal_bot_app=signal_bot_app,
                             autobet_app=autobet_app,
                         )
-                elif engine.signal_client.last_status_code == 429:
+                elif "429" in str(engine.signal_client.last_error):
                     stream.rate_limit_until = time.time() + 12.0
                     stream.signal_status = "429 Cooldown (12s)"
                 elif engine.signal_client.last_error:
@@ -1308,7 +1276,7 @@ async def poll_game_loop(
             await asyncio.wait_for(_tick(), timeout=22.0)
         except asyncio.TimeoutError:
             stream.signal_status = "Poll Timeout (Recovered)"
-            await engine.signal_client.reset_session()
+            await engine.signal_client.close()
             print(f"[{stream.label}] Tick timeout > 22s; session reset.", flush=True)
         except asyncio.CancelledError:
             raise
@@ -1327,7 +1295,6 @@ async def watchdog_loop(
     wingo_signal_app: Optional[Application],
     autobet_app: Application,
 ) -> None:
-    """Restarts any polling task automatically if it ever dies or freezes > 60s."""
     while True:
         await asyncio.sleep(15.0)
         now = time.time()
@@ -1337,7 +1304,7 @@ async def watchdog_loop(
         if trx_task is None or trx_task.done() or (now - trx_st.last_heartbeat > 60.0):
             if trx_task and not trx_task.done():
                 trx_task.cancel()
-            await engine.signal_client.reset_session()
+            await engine.signal_client.close()
             trx_st.last_heartbeat = now
             tasks["TRX"] = asyncio.create_task(
                 poll_game_loop("TRX", POLL_INTERVAL, trx_signal_app, autobet_app)
@@ -1350,7 +1317,7 @@ async def watchdog_loop(
             if w_task is None or w_task.done() or (now - w_st.last_heartbeat > 60.0):
                 if w_task and not w_task.done():
                     w_task.cancel()
-                await engine.signal_client.reset_session()
+                await engine.signal_client.close()
                 w_st.last_heartbeat = now
                 tasks["WINGO"] = asyncio.create_task(
                     poll_game_loop("WINGO", WINGO_POLL_INTERVAL, wingo_signal_app, autobet_app)
