@@ -36,8 +36,8 @@ AUTOBET_BOT_TOKEN = (
     or "9000137926:AAFQi-c7aUyGn_ljfoctYtYw-7FKMwUkmcw"
 )
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "6492719468"))
-POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.5"))
-WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", "1.5"))
+POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "2.0"))
+WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", "2.0"))
 PORT = int(os.getenv("PORT", "10000"))
 
 SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
@@ -448,11 +448,12 @@ class UniversalInfoCore:
 
 
 class GameStreamState:
-    def __init__(self, game_key: str, label: str, type_id: int, channel_id: int) -> None:
+    def __init__(self, game_key: str, label: str, type_id: int, channel_id: int, period_sec: int) -> None:
         self.game_key = game_key
         self.label = label
         self.type_id = type_id
         self.channel_id = channel_id
+        self.period_sec = period_sec
         self.strategy = UniversalInfoCore(max_history=160)
         self.current_side: str = "B"
         self.current_step: int = 1
@@ -460,6 +461,8 @@ class GameStreamState:
         self.latest_signal: Optional[Dict[str, object]] = None
         self.signal_status: str = "Starting..."
         self.last_heartbeat: float = time.time()
+        self.last_result_at: float = 0.0
+        self.rate_limit_until: float = 0.0
 
 
 class SharedEngine:
@@ -470,11 +473,12 @@ class SharedEngine:
         self.bankroll.recalculate_blocks(force_reset_to_block1=True)
 
         self.streams: Dict[str, GameStreamState] = {
-            "TRX": GameStreamState("TRX", "TRX 1M", TRX_TYPE_ID, TRX_SIGNAL_CHANNEL_ID),
-            "WINGO": GameStreamState("WINGO", "WINGO 30S", WINGO_TYPE_ID, WINGO_SIGNAL_CHANNEL_ID),
+            "TRX": GameStreamState("TRX", "TRX 1M", TRX_TYPE_ID, TRX_SIGNAL_CHANNEL_ID, period_sec=60),
+            "WINGO": GameStreamState("WINGO", "WINGO 30S", WINGO_TYPE_ID, WINGO_SIGNAL_CHANNEL_ID, period_sec=30),
         }
         self.active_game: str = "TRX"
         self.in_range_menu: bool = False
+        self.poll_lock: asyncio.Lock = asyncio.Lock()
 
         self.autobet_running: bool = False
         self.bet_chat_id: int = ADMIN_USER_ID
@@ -624,7 +628,7 @@ def format_full_info() -> str:
     blk_idx = b.active_block_idx
 
     run_short = "RUN" if engine.autobet_running else "STOP"
-    sig_short = "ON" if "ON" in s.signal_status else "OFF"
+    sig_short = "ON" if "ON" in s.signal_status else s.signal_status
     other_key = "WINGO" if engine.active_game == "TRX" else "TRX"
     other_sig = "ON" if "ON" in engine.streams[other_key].signal_status else "OFF"
 
@@ -1038,14 +1042,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await send_short_reply(update, "Menu ready.", with_menu=True)
 
 
-async def resolve_target_issue(completed_issue: str, type_id: int, game_mode: str) -> str:
-    try:
-        ok, active_issue, _ = await engine.signal_client.get_game_issue(type_id=type_id, game_mode=game_mode)
-        if ok and active_issue and str(active_issue) != str(completed_issue):
-            return str(active_issue)
-    except Exception:
-        pass
-
+def infer_next_issue(completed_issue: str) -> str:
     digits_only = "".join(ch for ch in str(completed_issue) if ch.isdigit())
     if digits_only:
         return str(int(digits_only) + 1)
@@ -1155,7 +1152,7 @@ async def process_new_result(
     next_side, confidence, top_engine = stream.strategy.predict()
     stream.current_side = next_side
 
-    target_issue = await resolve_target_issue(completed_issue, type_id=stream.type_id, game_mode=stream.game_key)
+    target_issue = infer_next_issue(completed_issue)
     target_p3 = last_three_digits(target_issue)
     code = f"{stream.current_side}{stream.current_step}"
     stream.latest_signal = {
@@ -1239,6 +1236,27 @@ async def process_new_result(
                 )
 
 
+def _compute_smart_sleep(stream: GameStreamState, base_interval: float) -> float:
+    """
+    Period-aware polling to avoid HTTP 429 rate limits:
+    - If rate-limited, respect cooldown.
+    - During quiet mid-round seconds, poll gently (4.5s-6.0s).
+    - Near round close (last 7 seconds), poll fast (base_interval) for instant signal.
+    """
+    now = time.time()
+    if stream.rate_limit_until > now:
+        return max(1.0, stream.rate_limit_until - now)
+
+    if stream.last_result_at <= 0:
+        return max(2.5, base_interval)
+
+    elapsed = now - stream.last_result_at
+    rem = stream.period_sec - elapsed
+    if rem > 7.5:
+        return min(5.5, max(2.5, rem - 6.0))
+    return max(1.5, base_interval)
+
+
 async def poll_game_loop(
     game_key: str,
     interval: float,
@@ -1246,27 +1264,34 @@ async def poll_game_loop(
     autobet_app: Application,
 ) -> None:
     stream = engine.streams[game_key]
+    if game_key == "WINGO":
+        await asyncio.sleep(1.2)
+
     while True:
         stream.last_heartbeat = time.time()
         try:
             async def _tick() -> None:
-                if not engine.signal_client.token and SIGNAL_USERNAME and SIGNAL_PASSWORD:
-                    ok = await engine.signal_client.ensure_authenticated(force=True)
-                    if not ok:
-                        stream.signal_status = f"Auth Error: {engine.signal_client.last_error}"
+                async with engine.poll_lock:
+                    if not engine.signal_client.token and SIGNAL_USERNAME and SIGNAL_PASSWORD:
+                        ok = await engine.signal_client.ensure_authenticated(force=True)
+                        if not ok:
+                            stream.signal_status = f"Auth Error: {engine.signal_client.last_error}"
 
-                fetch_size = 60 if not stream.strategy.is_warmed_up else 10
-                history = await engine.signal_client.get_history_list(
-                    type_id=stream.type_id,
-                    page_size=fetch_size,
-                    game_mode=stream.game_key,
-                )
+                    fetch_size = 60 if not stream.strategy.is_warmed_up else 10
+                    history = await engine.signal_client.get_history_list(
+                        type_id=stream.type_id,
+                        page_size=fetch_size,
+                        game_mode=stream.game_key,
+                    )
+                    await asyncio.sleep(0.35)
+
                 if history:
                     stream.signal_status = "24/7 ON"
                     completed_issue = str(history[0]["issue"])
                     if completed_issue and completed_issue != stream.last_processed_issue:
                         prev_issue = stream.last_processed_issue
                         stream.last_processed_issue = completed_issue
+                        stream.last_result_at = time.time()
                         await process_new_result(
                             stream=stream,
                             history=history,
@@ -1274,6 +1299,9 @@ async def poll_game_loop(
                             signal_bot_app=signal_bot_app,
                             autobet_app=autobet_app,
                         )
+                elif engine.signal_client.last_status_code == 429:
+                    stream.rate_limit_until = time.time() + 12.0
+                    stream.signal_status = "429 Cooldown (12s)"
                 elif engine.signal_client.last_error:
                     stream.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
 
@@ -1289,7 +1317,8 @@ async def poll_game_loop(
             print(f"[{stream.label}] Poll exception: {exc}", flush=True)
 
         stream.last_heartbeat = time.time()
-        await asyncio.sleep(interval)
+        sleep_sec = _compute_smart_sleep(stream, interval)
+        await asyncio.sleep(sleep_sec)
 
 
 async def watchdog_loop(
