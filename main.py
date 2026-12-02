@@ -2,9 +2,11 @@ import asyncio
 import math
 import os
 import random
+import time
 from typing import Dict, List, Optional, Tuple
 from aiohttp import web
 from telegram import BotCommand, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from api_client import SixLotteryClient
@@ -41,7 +43,7 @@ PORT = int(os.getenv("PORT", "10000"))
 SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
 SIGNAL_PASSWORD = os.getenv("SIGNAL_PASSWORD", "").strip()
 
-AUTO_REBALANCE_PCT = 10.0  # Fallback percentage if base_b1 cannot step yet
+AUTO_REBALANCE_PCT = 10.0
 RANGE_PRESETS = ("1-3", "2-4", "3-5", "4-6", "5-7")
 
 # Pure-ASCII Unicode escapes so mobile copy-paste never strips emojis/symbols
@@ -71,7 +73,6 @@ ENDASH = "\u2013"
 
 
 def _log_half_sum(x: float, y: float) -> float:
-    """Numerically stable log(0.5 * exp(x) + 0.5 * exp(y))."""
     m = x if x > y else y
     return m + math.log(0.5 * (math.exp(x - m) + math.exp(y - m)))
 
@@ -99,11 +100,11 @@ def _sigmoid(x: float) -> float:
 
 class ContextTreeWeighting:
     """
-    Exact Log-Space Context-Tree Weighting (Willems 1995) over a bounded sliding window.
-    Mixes all pattern depths 0..D via Krichevsky-Trofimov (KT) Bayesian weighting.
+    Lightweight Exact Log-Space Context-Tree Weighting (Willems 1995)
+    tuned for Render Free Tier low-CPU non-blocking execution.
     """
 
-    def __init__(self, depth: int = 10, window: int = 200) -> None:
+    def __init__(self, depth: int = 7, window: int = 120) -> None:
         self.depth = depth
         self.window = window
 
@@ -114,7 +115,6 @@ class ContextTreeWeighting:
             return 0.5
 
         d = min(self.depth, n - 1)
-        # node -> [count_s, count_b, log_pe, log_pw]
         nodes: Dict[str, List[float]] = {}
 
         for t in range(d, n):
@@ -186,14 +186,14 @@ class PremiumEchoStateNetwork:
 
     def __init__(
         self,
-        reservoir_size: int = 24,
+        reservoir_size: int = 20,
         leaking_rate: float = 0.35,
         spectral_radius: float = 0.85,
         rls_lambda: float = 0.96,
         seed: int = 42,
     ) -> None:
         self.n_res = reservoir_size
-        self.n_in = 11  # 5 normalized premium digits + 5 deltas + 1 bias
+        self.n_in = 11
         self.alpha = leaking_rate
         self.rls_lambda = rls_lambda
         self.seed = seed
@@ -209,14 +209,13 @@ class PremiumEchoStateNetwork:
             for _ in range(self.n_res)
         ]
 
-        # Sparse reservoir matrix scaled to target spectral radius via power iteration
         raw_w: List[List[float]] = [
             [rng.uniform(-1.0, 1.0) if rng.random() < 0.25 else 0.0 for _ in range(self.n_res)]
             for _ in range(self.n_res)
         ]
         vec = [rng.uniform(-1.0, 1.0) for _ in range(self.n_res)]
         est_sr = 1.0
-        for _ in range(18):
+        for _ in range(15):
             nxt = [sum(raw_w[i][j] * vec[j] for j in range(self.n_res)) for i in range(self.n_res)]
             norm = math.sqrt(sum(v * v for v in nxt))
             if norm < 1e-9:
@@ -313,30 +312,21 @@ class PremiumEchoStateNetwork:
                 row[j] = (row[j] - ki * pz[j]) * inv_lam
             trace += row[i]
 
-        # Numerical stability guard for 24/7 operation
         if trace > 50_000.0 or trace <= 0.0 or math.isnan(trace):
             self._reset_rls_matrix()
 
 
 class UniversalInfoCore:
-    """
-    Universal Information-Theoretic Core:
-    - ctw_fast : Exact Context-Tree Weighting (Depth 6, Window 60)
-    - ctw_deep : Exact Context-Tree Weighting (Depth 10, Window 200)
-    - esn_5d   : 5-Digit `premium` Echo State Network + Online RLS
-    Fused via Fixed-Share Log-Loss Meta-Weighting in Log-Odds space.
-    """
-
     CORE_NAMES = ("ctw_fast", "ctw_deep", "esn_5d")
 
-    def __init__(self, max_history: int = 250) -> None:
+    def __init__(self, max_history: int = 160) -> None:
         self.max_history = max_history
         self.bits: List[int] = []
         self.digits: List[int] = []
 
-        self.ctw_fast = ContextTreeWeighting(depth=6, window=60)
-        self.ctw_deep = ContextTreeWeighting(depth=10, window=200)
-        self.esn_5d = PremiumEchoStateNetwork(reservoir_size=24, seed=42)
+        self.ctw_fast = ContextTreeWeighting(depth=5, window=45)
+        self.ctw_deep = ContextTreeWeighting(depth=7, window=120)
+        self.esn_5d = PremiumEchoStateNetwork(reservoir_size=20, seed=42)
 
         self.meta_weights: Dict[str, float] = {k: 1.0 / 3.0 for k in self.CORE_NAMES}
         self.last_core_probs: Dict[str, float] = {k: 0.5 for k in self.CORE_NAMES}
@@ -372,11 +362,12 @@ class UniversalInfoCore:
             self.is_warmed_up = True
             return
 
-        seed_count = min(6, len(history_oldest_to_newest))
-        for item in history_oldest_to_newest[:seed_count]:
+        trimmed = history_oldest_to_newest[-60:]
+        seed_count = min(6, len(trimmed))
+        for item in trimmed[:seed_count]:
             self.push_result(int(item["number"]), str(item.get("premium", "")))
 
-        for item in history_oldest_to_newest[seed_count:]:
+        for item in trimmed[seed_count:]:
             self.predict()
             actual_bs = str(item["bs"])
             self.update_weights(actual_bs, track_live_stats=False)
@@ -415,11 +406,8 @@ class UniversalInfoCore:
 
     def update_weights(self, actual_bs: str, track_live_stats: bool = True) -> None:
         actual_bit = 1 if actual_bs == "B" else 0
-
-        # 1. Online RLS update for 5-Digit Echo State Network
         self.esn_5d.update_rls(actual_bit)
 
-        # 2. Fixed-Share Log-Loss meta-weight update across CTW-Fast, CTW-Deep, ESN-5D
         eta = 1.4
         share_alpha = 0.08
         unnorm: Dict[str, float] = {}
@@ -465,12 +453,13 @@ class GameStreamState:
         self.label = label
         self.type_id = type_id
         self.channel_id = channel_id
-        self.strategy = UniversalInfoCore(max_history=250)
+        self.strategy = UniversalInfoCore(max_history=160)
         self.current_side: str = "B"
         self.current_step: int = 1
         self.last_processed_issue: Optional[str] = None
         self.latest_signal: Optional[Dict[str, object]] = None
         self.signal_status: str = "Starting..."
+        self.last_heartbeat: float = time.time()
 
 
 class SharedEngine:
@@ -590,17 +579,43 @@ def last_three_digits(issue: str) -> str:
     return digits_only[-3:] if len(digits_only) >= 3 else digits_only.zfill(3)
 
 
+async def safe_send_message(
+    bot_app: Application,
+    chat_id: int,
+    text: str,
+    reply_markup: Optional[ReplyKeyboardMarkup] = None,
+) -> bool:
+    if not chat_id:
+        return False
+    for attempt in range(2):
+        try:
+            await asyncio.wait_for(
+                bot_app.bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                ),
+                timeout=8.0,
+            )
+            return True
+        except RetryAfter as rf:
+            wait_s = min(float(getattr(rf, "retry_after", 2.0)), 5.0)
+            await asyncio.sleep(wait_s)
+        except (asyncio.TimeoutError, TelegramError, Exception) as exc:
+            print(f"[TG SEND] Attempt {attempt + 1} error ({chat_id}): {exc}", flush=True)
+            await asyncio.sleep(0.5)
+    return False
+
+
 async def notify_bet_admin(autobet_app: Application, text: str, refresh_menu: bool = False) -> None:
     if not engine.bet_chat_id:
         return
-    try:
-        await autobet_app.bot.send_message(
-            chat_id=engine.bet_chat_id,
-            text=text,
-            reply_markup=build_reply_keyboard() if refresh_menu else None,
-        )
-    except Exception as exc:
-        print(f"[BET NOTIFY] Send error: {exc}", flush=True)
+    await safe_send_message(
+        bot_app=autobet_app,
+        chat_id=engine.bet_chat_id,
+        text=text,
+        reply_markup=build_reply_keyboard() if refresh_menu else None,
+    )
 
 
 def format_full_info() -> str:
@@ -625,6 +640,7 @@ def format_full_info() -> str:
     wr_str = s.strategy.get_winrate_compact()
     top_eng = s.strategy.last_top_engine
     core_snap = s.strategy.get_core_snapshot()
+    lag_sec = int(max(0.0, time.time() - s.last_heartbeat))
 
     block_lines: List[str] = []
     for idx, steps in enumerate(b.block_steps):
@@ -636,7 +652,7 @@ def format_full_info() -> str:
 
     return (
         f"{CHART_ICON} INFO (CTW + 5D-ESN)\n"
-        f"{GAME_ICON} Game: {s.label} | {BOT_ICON} {b.mode} ({run_short}) | {ANTENNA_ICON} Sig: {sig_short} ({other_key}:{other_sig})\n"
+        f"{GAME_ICON} Game: {s.label} | {BOT_ICON} {b.mode} ({run_short}) | {ANTENNA_ICON} Sig: {sig_short} ({lag_sec}s) | {other_key}:{other_sig}\n"
         f"{TREND_ICON} WR: {wr_str} ({top_eng}) | {PIN_ICON} Rng: L{b.entry_start}{ENDASH}L{b.entry_end}\n"
         f"{BOT_ICON} Core P(B): {core_snap}\n"
         f"{MONEY_ICON} Bal: {b.current_balance:,.2f} | {CASH_ICON} P/L: {b.session_net_pnl:+,.2f} | {BET_ICON} Tgt: {tgt_str}\n\n"
@@ -841,7 +857,6 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    # Range sub-menu handling
     if engine.in_range_menu:
         if text == "Back":
             engine.in_range_menu = False
@@ -1062,7 +1077,8 @@ async def process_new_result(
 
             if matched_bs == prev_side:
                 if stream.channel_id:
-                    await signal_bot_app.bot.send_message(
+                    await safe_send_message(
+                        bot_app=signal_bot_app,
                         chat_id=stream.channel_id,
                         text=f"{WIN_ICON} WIN {DASH} {prev_p3} ({prev_side}{prev_step}) {PARTY_ICON}",
                     )
@@ -1085,6 +1101,8 @@ async def process_new_result(
             new_items.append(item)
         for item in reversed(new_items):
             stream.strategy.push_result(int(item["number"]), str(item.get("premium", "")))
+
+    await asyncio.sleep(0)
 
     # 3. Verify active bet against its EXACT period result & send outcome alert
     if is_active_bet_game and engine.autobet_running and engine.active_bet_record:
@@ -1110,7 +1128,6 @@ async def process_new_result(
                 f"{BAG_ICON} Bal: {engine.bankroll.current_balance:,.2f} | Net P/L: {engine.bankroll.session_net_pnl:+,.2f}",
             )
 
-            # Check Auto-Rebalance on win when next base_b1 threshold is reached
             if won:
                 rebal_msg = engine.check_and_apply_auto_rebalance()
                 if rebal_msg:
@@ -1121,7 +1138,6 @@ async def process_new_result(
                         f"{BAG_ICON} Bal: {engine.bankroll.current_balance:,.2f} | {rebal_msg}",
                     )
 
-            # Check Profit Target (Stop-Win)
             target_amt = engine.get_profit_target_amount()
             if target_amt is not None and engine.bankroll.session_net_pnl >= target_amt:
                 engine.autobet_running = False
@@ -1154,7 +1170,8 @@ async def process_new_result(
 
     fire_badge = f" {FIRE_ICON}" if confidence >= 60 else ""
     if stream.channel_id:
-        await signal_bot_app.bot.send_message(
+        await safe_send_message(
+            bot_app=signal_bot_app,
             chat_id=stream.channel_id,
             text=f"{target_p3} {DASH} {code}{fire_badge}",
         )
@@ -1230,42 +1247,92 @@ async def poll_game_loop(
 ) -> None:
     stream = engine.streams[game_key]
     while True:
+        stream.last_heartbeat = time.time()
         try:
-            if not engine.signal_client.token and SIGNAL_USERNAME and SIGNAL_PASSWORD:
-                ok = await engine.signal_client.ensure_authenticated(force=True)
-                if not ok:
-                    stream.signal_status = f"Auth Error: {engine.signal_client.last_error}"
+            async def _tick() -> None:
+                if not engine.signal_client.token and SIGNAL_USERNAME and SIGNAL_PASSWORD:
+                    ok = await engine.signal_client.ensure_authenticated(force=True)
+                    if not ok:
+                        stream.signal_status = f"Auth Error: {engine.signal_client.last_error}"
 
-            fetch_size = 100 if not stream.strategy.is_warmed_up else 10
-            history = await engine.signal_client.get_history_list(
-                type_id=stream.type_id,
-                page_size=fetch_size,
-                game_mode=stream.game_key,
-            )
-            if history:
-                stream.signal_status = "24/7 ON"
-                completed_issue = str(history[0]["issue"])
-                if completed_issue and completed_issue != stream.last_processed_issue:
-                    prev_issue = stream.last_processed_issue
-                    stream.last_processed_issue = completed_issue
-                    await process_new_result(
-                        stream=stream,
-                        history=history,
-                        prev_processed_issue=prev_issue,
-                        signal_bot_app=signal_bot_app,
-                        autobet_app=autobet_app,
-                    )
-            elif engine.signal_client.last_error:
-                stream.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
+                fetch_size = 60 if not stream.strategy.is_warmed_up else 10
+                history = await engine.signal_client.get_history_list(
+                    type_id=stream.type_id,
+                    page_size=fetch_size,
+                    game_mode=stream.game_key,
+                )
+                if history:
+                    stream.signal_status = "24/7 ON"
+                    completed_issue = str(history[0]["issue"])
+                    if completed_issue and completed_issue != stream.last_processed_issue:
+                        prev_issue = stream.last_processed_issue
+                        stream.last_processed_issue = completed_issue
+                        await process_new_result(
+                            stream=stream,
+                            history=history,
+                            prev_processed_issue=prev_issue,
+                            signal_bot_app=signal_bot_app,
+                            autobet_app=autobet_app,
+                        )
+                elif engine.signal_client.last_error:
+                    stream.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
+
+            await asyncio.wait_for(_tick(), timeout=22.0)
+        except asyncio.TimeoutError:
+            stream.signal_status = "Poll Timeout (Recovered)"
+            await engine.signal_client.reset_session()
+            print(f"[{stream.label}] Tick timeout > 22s; session reset.", flush=True)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             stream.signal_status = f"Poll Error: {exc}"
             print(f"[{stream.label}] Poll exception: {exc}", flush=True)
 
+        stream.last_heartbeat = time.time()
         await asyncio.sleep(interval)
 
 
+async def watchdog_loop(
+    tasks: Dict[str, asyncio.Task],
+    trx_signal_app: Application,
+    wingo_signal_app: Optional[Application],
+    autobet_app: Application,
+) -> None:
+    """Restarts any polling task automatically if it ever dies or freezes > 60s."""
+    while True:
+        await asyncio.sleep(15.0)
+        now = time.time()
+
+        trx_task = tasks.get("TRX")
+        trx_st = engine.streams["TRX"]
+        if trx_task is None or trx_task.done() or (now - trx_st.last_heartbeat > 60.0):
+            if trx_task and not trx_task.done():
+                trx_task.cancel()
+            await engine.signal_client.reset_session()
+            trx_st.last_heartbeat = now
+            tasks["TRX"] = asyncio.create_task(
+                poll_game_loop("TRX", POLL_INTERVAL, trx_signal_app, autobet_app)
+            )
+            print("[WATCHDOG] Restarted TRX polling loop.", flush=True)
+
+        if wingo_signal_app is not None:
+            w_task = tasks.get("WINGO")
+            w_st = engine.streams["WINGO"]
+            if w_task is None or w_task.done() or (now - w_st.last_heartbeat > 60.0):
+                if w_task and not w_task.done():
+                    w_task.cancel()
+                await engine.signal_client.reset_session()
+                w_st.last_heartbeat = now
+                tasks["WINGO"] = asyncio.create_task(
+                    poll_game_loop("WINGO", WINGO_POLL_INTERVAL, wingo_signal_app, autobet_app)
+                )
+                print("[WATCHDOG] Restarted WINGO polling loop.", flush=True)
+
+
 async def health_handler(request: web.Request) -> web.Response:
-    return web.Response(text="OK")
+    trx_age = int(time.time() - engine.streams["TRX"].last_heartbeat)
+    wingo_age = int(time.time() - engine.streams["WINGO"].last_heartbeat)
+    return web.Response(text=f"OK | TRX_age={trx_age}s | WINGO_age={wingo_age}s")
 
 
 async def start_web_server() -> web.AppRunner:
@@ -1328,19 +1395,24 @@ async def run_all_bots() -> None:
         await wingo_signal_app.updater.start_polling(drop_pending_updates=True)
     await autobet_app.updater.start_polling(drop_pending_updates=True)
 
-    tasks = [
-        asyncio.create_task(poll_game_loop("TRX", POLL_INTERVAL, trx_signal_app, autobet_app)),
-    ]
+    tasks: Dict[str, asyncio.Task] = {
+        "TRX": asyncio.create_task(poll_game_loop("TRX", POLL_INTERVAL, trx_signal_app, autobet_app)),
+    }
     if wingo_signal_app:
-        tasks.append(
-            asyncio.create_task(poll_game_loop("WINGO", WINGO_POLL_INTERVAL, wingo_signal_app, autobet_app))
+        tasks["WINGO"] = asyncio.create_task(
+            poll_game_loop("WINGO", WINGO_POLL_INTERVAL, wingo_signal_app, autobet_app)
         )
+
+    wd_task = asyncio.create_task(
+        watchdog_loop(tasks, trx_signal_app, wingo_signal_app, autobet_app)
+    )
 
     try:
         while True:
             await asyncio.sleep(3600)
     finally:
-        for t in tasks:
+        wd_task.cancel()
+        for t in tasks.values():
             t.cancel()
         await autobet_app.updater.stop()
         if wingo_signal_app:
