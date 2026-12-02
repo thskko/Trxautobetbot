@@ -1273,11 +1273,11 @@ async def poll_game_loop(
                 elif engine.signal_client.last_error:
                     stream.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
 
-            await asyncio.wait_for(_tick(), timeout=22.0)
+            await asyncio.wait_for(_tick(), timeout=12.0)
         except asyncio.TimeoutError:
             stream.signal_status = "Poll Timeout (Recovered)"
             await engine.signal_client.close()
-            print(f"[{stream.label}] Tick timeout > 22s; session reset.", flush=True)
+            print(f"[{stream.label}] Tick timeout > 12s; session reset.", flush=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
