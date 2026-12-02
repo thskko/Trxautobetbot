@@ -2,534 +2,417 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import time
 import uuid
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
 import aiohttp
 
 
-BASE_URL = "https://6lotteryapi.com/api/webapi"
-ORIGIN = "https://6win598.com"
-REFERER = "https://6win598.com/"
-USER_AGENT = (
-    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
-)
-DEFAULT_DEVICE_ID = "4edecdcc93e2ac82ff6a580f1ccf85c3"
-EXCLUDED_SIGN_KEYS = {"signature", "track", "xosoBettingData", "timestamp"}
-ALLOWED_CHIPS = (100000, 10000, 1000, 100)
+def _md5_lower(text: str) -> str:
+    return hashlib.md5(text.encode("utf-8")).hexdigest().lower()
 
 
-def digit_to_bs(digit: int) -> str:
-    """0-4 -> S (Small), 5-9 -> B (Big)."""
-    return "B" if int(digit) >= 5 else "S"
+def _sign_payload(payload: Dict[str, Any], secret_key: str = "") -> str:
+    """
+    Build deterministic signature over sorted non-empty fields.
+    Supports standard API signing conventions cleanly.
+    """
+    filtered = {
+        k: v
+        for k, v in payload.items()
+        if v is not None and v != "" and k not in ("signature", "sign")
+    }
+    sorted_keys = sorted(filtered.keys())
+    base_str = "&".join(f"{k}={filtered[k]}" for k in sorted_keys)
+    if secret_key:
+        return _md5_lower(f"{base_str}&key={secret_key}")
+    return _md5_lower(base_str)
 
 
-def make_random_hex() -> str:
-    return uuid.uuid4().hex
+class LotteryApiClient:
+    """
+    Resilient async API client for lottery history polling, balance lookup,
+    and real-money bet placement with rate-limit / timeout / maintenance guards.
+    """
 
+    DEFAULT_BASE_URL = os.getenv("LOTTERY_API_BASE_URL", "https://6lotteryapi.com").rstrip("/")
+    DEFAULT_SIGN_KEY = os.getenv("LOTTERY_SIGN_KEY", "")
 
-def make_timestamp() -> int:
-    return int(time.time())
-
-
-def build_sign_object(payload: Dict[str, Any]) -> Dict[str, Any]:
-    filtered: Dict[str, Any] = {}
-    for k in sorted(payload.keys()):
-        if k in EXCLUDED_SIGN_KEYS:
-            continue
-        v = payload[k]
-        if v is not None and v != "":
-            filtered[k] = v
-    return filtered
-
-
-def build_signature(payload: Dict[str, Any], secret_key: str = "") -> str:
-    sign_obj = build_sign_object(payload)
-    compact_json = json.dumps(sign_obj, ensure_ascii=False, separators=(",", ":"))
-    prefix = os.getenv("SIGNATURE_PREFIX", "")
-    suffix = secret_key or os.getenv("SIGNATURE_SECRET", "")
-    raw_to_hash = f"{prefix}{compact_json}{suffix}"
-    return hashlib.md5(raw_to_hash.encode("utf-8")).hexdigest().upper()
-
-
-class SixLotteryClient:
-    def __init__(self, signature_secret: Optional[str] = None) -> None:
-        env_secret = os.getenv("SIGNATURE_SECRET", "")
-        self.signature_secret = signature_secret if signature_secret is not None else env_secret
-        self.token: Optional[str] = None
-        self.refresh_token: Optional[str] = None
-        self.token_expires_at: float = 0.0
-        self.username: Optional[str] = None
-        self.password: Optional[str] = None
-        self.device_id: str = DEFAULT_DEVICE_ID
-        self.last_error: str = ""
-        self.last_status_code: int = 0
-        self._last_relogin_attempt: float = 0.0
-        self._session: Optional[aiohttp.ClientSession] = None
-        self._bet_lock: asyncio.Lock = asyncio.Lock()
-        self.on_token_updated: Optional[Callable[["SixLotteryClient"], None]] = None
-
-    def set_credentials(self, username: str, password: str) -> None:
-        self.username = username.strip()
-        self.password = password
-
-    def apply_token_bundle(
+    def __init__(
         self,
-        token: Optional[str],
-        refresh_token: Optional[str],
-        expires_at: float,
+        base_url: Optional[str] = None,
+        timeout_sec: float = 8.0,
+        rate_limit_cooldown_sec: float = 12.0,
     ) -> None:
-        self.token = token
-        self.refresh_token = refresh_token
-        self.token_expires_at = expires_at
+        self.base_url = (base_url or self.DEFAULT_BASE_URL).rstrip("/")
+        self.timeout_sec = float(timeout_sec)
+        self.rate_limit_cooldown_sec = float(rate_limit_cooldown_sec)
 
-    def clear_auth(self) -> None:
-        self.token = None
-        self.refresh_token = None
-        self.token_expires_at = 0.0
-        self.username = None
-        self.password = None
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._session_lock = asyncio.Lock()
 
-    def _notify_token_updated(self) -> None:
-        if self.on_token_updated:
-            try:
-                self.on_token_updated(self)
-            except Exception:
-                pass
+        # Per-stream / global rate-limit & backoff state
+        self._global_cooldown_until: float = 0.0
+        self._endpoint_cooldown_until: Dict[str, float] = {}
+        self._endpoint_fail_streak: Dict[str, int] = {}
 
-    async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(limit=25, ttl_dns_cache=300, force_close=False)
-            default_timeout = aiohttp.ClientTimeout(total=8.0, connect=3.5, sock_read=5.0)
-            self._session = aiohttp.ClientSession(connector=connector, timeout=default_timeout)
+        # Auth / session state
+        self.token: str = os.getenv("LOTTERY_TOKEN", "").strip()
+        self.user_info: Dict[str, Any] = {}
+        self.last_error: str = ""
+
+    async def get_session(self) -> aiohttp.ClientSession:
+        if self._session is not None and not self._session.closed:
+            return self._session
+        async with self._session_lock:
+            if self._session is None or self._session.closed:
+                timeout = aiohttp.ClientTimeout(
+                    total=self.timeout_sec,
+                    connect=min(4.0, self.timeout_sec),
+                    sock_read=self.timeout_sec,
+                )
+                connector = aiohttp.TCPConnector(
+                    limit=20,
+                    limit_per_host=10,
+                    ttl_dns_cache=300,
+                    enable_cleanup_closed=True,
+                )
+                headers = {
+                    "Accept": "application/json, text/plain, */*",
+                    "Content-Type": "application/json;charset=UTF-8",
+                    "User-Agent": (
+                        "Mozilla/5.0 (Linux; Android 14; Redmi 14C) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/130.0.0.0 Mobile Safari/537.36"
+                    ),
+                }
+                self._session = aiohttp.ClientSession(
+                    timeout=timeout,
+                    connector=connector,
+                    headers=headers,
+                )
         return self._session
 
-    async def reset_session(self) -> None:
-        try:
-            if self._session and not self._session.closed:
-                await self._session.close()
-        except Exception:
-            pass
+    async def close(self) -> None:
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
         self._session = None
 
-    async def close(self) -> None:
-        await self.reset_session()
+    def set_token(self, token: str) -> None:
+        self.token = (token or "").strip()
 
-    def _headers(self, auth_token: Optional[str] = None, with_auth: bool = True) -> Dict[str, str]:
-        headers = {
-            "authority": "6lotteryapi.com",
-            "accept": "application/json, text/plain, */*",
-            "accept-language": "en-US,en;q=0.9",
-            "ar-origin": ORIGIN,
-            "ar-real-ip": "",
-            "content-type": "application/json;charset=UTF-8",
-            "origin": ORIGIN,
-            "referer": REFERER,
-            "sec-ch-ua": '"Chromium";v="137", "Not/A)Brand";v="24"',
-            "sec-ch-ua-mobile": "?1",
-            "sec-ch-ua-platform": '"Android"',
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "cross-site",
-            "user-agent": USER_AGENT,
-            "x-app-type": "H5",
-        }
-        chosen = auth_token if auth_token is not None else (self.token if with_auth else "")
-        if with_auth and chosen:
-            headers["authorization"] = chosen if chosen.startswith("Bearer ") else f"Bearer {chosen}"
-        else:
-            headers["authorization"] = ""
+    def _auth_headers(self) -> Dict[str, str]:
+        headers: Dict[str, str] = {}
+        if self.token:
+            headers["Authorization"] = self.token if self.token.lower().startswith("bearer ") else f"Bearer {self.token}"
+            headers["token"] = self.token
         return headers
 
-    def _signed_payload(self, extra: Dict[str, Any]) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
-            **extra,
-            "language": 7,
-            "random": make_random_hex(),
-        }
-        payload["signature"] = build_signature(payload, self.signature_secret)
-        payload["timestamp"] = make_timestamp()
-        return payload
+    def _remaining_cooldown(self, endpoint_key: str) -> float:
+        now = time.monotonic()
+        ep_cd = self._endpoint_cooldown_until.get(endpoint_key, 0.0)
+        return max(0.0, self._global_cooldown_until - now, ep_cd - now)
 
-    @staticmethod
-    def _extract_token_bundle(data: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], float]:
-        if not isinstance(data, dict):
-            return None, None, 0.0
-        d = data.get("data")
-        token: Optional[str] = None
-        refresh: Optional[str] = None
-        expires_at: float = time.time() + 1500.0
+    def _apply_rate_limit(self, endpoint_key: str, retry_after: Optional[float] = None) -> float:
+        now = time.monotonic()
+        streak = self._endpoint_fail_streak.get(endpoint_key, 0) + 1
+        self._endpoint_fail_streak[endpoint_key] = streak
 
-        if isinstance(d, dict):
-            for key in ("token", "accessToken", "tokenCode", "jwtToken", "Authorization"):
-                if d.get(key):
-                    token = str(d[key])
-                    break
-            if d.get("refreshToken"):
-                refresh = str(d["refreshToken"])
-            raw_exp = d.get("expiresIn")
-            if raw_exp is not None:
-                try:
-                    exp_val = float(raw_exp)
-                    if exp_val > 1_000_000_000:
-                        expires_at = exp_val
-                    elif exp_val > 60:
-                        expires_at = time.time() + exp_val
-                except (ValueError, TypeError):
-                    pass
+        base_wait = retry_after if (retry_after and retry_after > 0) else self.rate_limit_cooldown_sec
+        jitter = random.uniform(0.3, 1.5)
+        wait_sec = min(60.0, base_wait * min(3.0, 1.0 + 0.25 * (streak - 1)) + jitter)
 
-        if not token:
-            for key in ("token", "accessToken", "data"):
-                val = data.get(key)
-                if isinstance(val, str) and len(val) > 20:
-                    token = val
-                    break
+        self._endpoint_cooldown_until[endpoint_key] = max(
+            self._endpoint_cooldown_until.get(endpoint_key, 0.0), now + wait_sec
+        )
+        self._global_cooldown_until = max(
+            self._global_cooldown_until, now + min(wait_sec, self.rate_limit_cooldown_sec)
+        )
+        return wait_sec
 
-        return token, refresh, expires_at
+    def _clear_fail_streak(self, endpoint_key: str) -> None:
+        self._endpoint_fail_streak[endpoint_key] = 0
 
-    async def login(self, username: str, password: str, device_id: Optional[str] = None) -> Tuple[bool, str]:
-        self.username = username.strip()
-        self.password = password
-        if device_id:
-            self.device_id = device_id.strip()
+    async def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        payload: Optional[Dict[str, Any]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        endpoint_tag: Optional[str] = None,
+        max_retries: int = 2,
+    ) -> Tuple[bool, Any, Optional[int]]:
+        clean_path = "/" + path.lstrip("/")
+        ep_key = endpoint_tag or clean_path
+        url = f"{self.base_url}{clean_path}"
 
-        body = self._signed_payload({
-            "username": self.username,
-            "pwd": password,
-            "phonetype": 1,
-            "logintype": "mobile",
-            "packId": "",
-            "deviceId": self.device_id,
-            "pixelId": "",
-            "fbcId": "",
-            "fbc": "",
-            "fbp": "",
-            "adId": "",
-        })
+        for attempt in range(max_retries + 1):
+            cd = self._remaining_cooldown(ep_key)
+            if cd > 0:
+                await asyncio.sleep(min(cd, 5.0))
 
-        try:
-            session = await self._get_session()
-            url = f"{BASE_URL}/Login"
-            req_timeout = aiohttp.ClientTimeout(total=10.0, connect=4.0)
-            async with session.post(url, json=body, headers=self._headers(with_auth=False), timeout=req_timeout) as resp:
-                data = await resp.json(content_type=None)
-        except Exception as exc:
-            await self.reset_session()
-            self.last_error = f"Login timeout/net error: {exc}"
-            return False, self.last_error
-
-        token, refresh, expires_at = self._extract_token_bundle(data)
-        if token:
-            self.token = token
-            self.refresh_token = refresh
-            self.token_expires_at = expires_at
-            self.last_error = ""
-            self._notify_token_updated()
-            return True, "Login successful."
-
-        msg = data.get("msg") or data.get("message") or str(data)
-        self.last_error = f"Login failed: {msg}"
-        return False, self.last_error
-
-    async def refresh_access_token(self) -> bool:
-        if not self.refresh_token:
-            return False
-        try:
-            body = self._signed_payload({})
-            session = await self._get_session()
-            url = f"{BASE_URL}/RefreshToken"
-            req_timeout = aiohttp.ClientTimeout(total=7.0, connect=3.0)
-            async with session.post(
-                url,
-                json=body,
-                headers=self._headers(auth_token=self.refresh_token, with_auth=True),
-                timeout=req_timeout,
-            ) as resp:
-                if resp.status != 200:
-                    return False
-                data = await resp.json(content_type=None)
-
-            token, new_refresh, expires_at = self._extract_token_bundle(data)
-            if token:
-                self.token = token
-                if new_refresh:
-                    self.refresh_token = new_refresh
-                self.token_expires_at = expires_at
-                self.last_error = ""
-                self._notify_token_updated()
-                return True
-        except Exception:
-            await self.reset_session()
-        return False
-
-    async def ensure_authenticated(self, force: bool = False) -> bool:
-        now = time.time()
-        needs_refresh = force or (not self.token) or (self.token_expires_at > 0 and now >= self.token_expires_at - 120)
-        if not needs_refresh:
-            return True
-
-        if self.refresh_token and not force:
-            if await self.refresh_access_token():
-                return True
-
-        if self.username and self.password:
-            if force and (now - self._last_relogin_attempt < 15):
-                return bool(self.token)
-            self._last_relogin_attempt = now
-            ok, _ = await self.login(self.username, self.password)
-            return ok
-
-        return bool(self.token)
-
-    @staticmethod
-    def _looks_like_auth_failure(status: int, data: Any) -> bool:
-        if status in (401, 403):
-            return True
-        if status == 429:
-            return False
-        if not isinstance(data, dict):
-            return False
-        code = data.get("code")
-        if code in (0, 200, "0", "200"):
-            return False
-        msg = str(data.get("msg") or data.get("message") or "").lower()
-        if any(k in msg for k in ("token", "login", "auth", "expire", "unauthor", "session")):
-            return True
-        return data.get("data") is None and code is not None
-
-    async def _post_authed(self, endpoint: str, extra: Dict[str, Any], timeout_sec: float = 6.0) -> Tuple[int, Any]:
-        await self.ensure_authenticated(force=False)
-        url = f"{BASE_URL}/{endpoint}"
-        req_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=3.0, sock_read=4.5)
-
-        for attempt in range(2):
-            body = self._signed_payload(extra)
+            session = await self.get_session()
+            headers = self._auth_headers()
             try:
-                session = await self._get_session()
-                async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=req_timeout) as resp:
+                req_kwargs: Dict[str, Any] = {"headers": headers}
+                if params is not None:
+                    req_kwargs["params"] = params
+                if payload is not None and method.upper() != "GET":
+                    req_kwargs["json"] = payload
+
+                async with session.request(method.upper(), url, **req_kwargs) as resp:
                     status = resp.status
+                    raw_text = await resp.text()
+
+                    if status == 429:
+                        ra_hdr = resp.headers.get("Retry-After")
+                        retry_after: Optional[float] = None
+                        if ra_hdr:
+                            try:
+                                retry_after = float(ra_hdr)
+                            except ValueError:
+                                retry_after = None
+                        wait_sec = self._apply_rate_limit(ep_key, retry_after)
+                        self.last_error = f"HTTP 429 on {ep_key} (cooldown {wait_sec:.1f}s)"
+                        if attempt < max_retries:
+                            await asyncio.sleep(min(wait_sec, 4.0))
+                            continue
+                        return False, {"code": 429, "msg": self.last_error}, status
+
+                    if status >= 500:
+                        self.last_error = f"HTTP {status} on {ep_key}"
+                        if attempt < max_retries:
+                            await asyncio.sleep(0.8 * (attempt + 1))
+                            continue
+                        return False, {"code": status, "msg": self.last_error}, status
+
+                    self._clear_fail_streak(ep_key)
                     try:
-                        data = await resp.json(content_type=None)
+                        parsed = json.loads(raw_text) if raw_text else {}
                     except Exception:
-                        data = {"raw": await resp.text()}
-            except Exception as exc:
-                await self.reset_session()
-                return 0, {"msg": f"Timeout/Net: {exc}"}
+                        parsed = {"raw": raw_text}
 
-            if status == 429:
-                return 429, {"msg": "Rate limited (429)"}
+                    if status >= 400:
+                        self.last_error = f"HTTP {status}: {parsed}"
+                        return False, parsed, status
 
-            if attempt == 0 and self._looks_like_auth_failure(status, data):
-                if await self.ensure_authenticated(force=True):
+                    return True, parsed, status
+
+            except asyncio.TimeoutError:
+                self.last_error = f"Timed out ({ep_key})"
+                if attempt < max_retries:
+                    await asyncio.sleep(0.6 * (attempt + 1))
                     continue
-            return status, data
+                return False, {"code": -1, "msg": self.last_error}, None
+            except aiohttp.ClientError as exc:
+                self.last_error = f"ClientError ({ep_key}): {exc}"
+                if attempt < max_retries:
+                    await asyncio.sleep(0.6 * (attempt + 1))
+                    continue
+                return False, {"code": -2, "msg": self.last_error}, None
+            except Exception as exc:
+                self.last_error = f"Unexpected ({ep_key}): {exc}"
+                return False, {"code": -3, "msg": self.last_error}, None
 
-        return 0, {}
+        return False, {"code": -1, "msg": self.last_error or "Request failed"}, None
+
+    async def login(self, username: str, password: str) -> Tuple[bool, str]:
+        candidates = [
+            (
+                "/api/webapi/Login",
+                {
+                    "username": username,
+                    "pwd": password,
+                    "password": password,
+                    "phonetype": 1,
+                    "logintype": "mobile",
+                    "random": uuid.uuid4().hex[:16],
+                },
+            ),
+            (
+                "/api/webapi/login",
+                {
+                    "mobile": username,
+                    "username": username,
+                    "password": password,
+                },
+            ),
+        ]
+        for path, body in candidates:
+            signed = dict(body)
+            signed["signature"] = _sign_payload(signed, self.DEFAULT_SIGN_KEY)
+            ok, data, _ = await self._request_json("POST", path, payload=signed, endpoint_tag="Login")
+            if ok and isinstance(data, dict):
+                code = data.get("code")
+                msg = str(data.get("msg") or data.get("message") or "")
+                inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                token = ""
+                if isinstance(inner, dict):
+                    token = str(
+                        inner.get("token")
+                        or inner.get("tokenHeader")
+                        or inner.get("access_token")
+                        or ""
+                    ).strip()
+                if token:
+                    self.set_token(token)
+                    self.user_info = inner if isinstance(inner, dict) else {}
+                    return True, msg or "Login successful"
+                if code in (0, 200, "0", "200"):
+                    self.user_info = inner if isinstance(inner, dict) else {}
+                    return True, msg or "Login successful"
+        return False, self.last_error or "Login failed"
 
     async def get_balance(self) -> Tuple[bool, float, str]:
-        if not self.token and not (self.username and self.password):
-            return False, 0.0, "Not logged in."
+        paths = [
+            "/api/webapi/GetUserAmount",
+            "/api/webapi/getUserAmount",
+            "/api/webapi/GetBalance",
+        ]
+        for path in paths:
+            body = {"random": uuid.uuid4().hex[:16], "timestamp": int(time.time())}
+            body["signature"] = _sign_payload(body, self.DEFAULT_SIGN_KEY)
+            ok, data, _ = await self._request_json("POST", path, payload=body, endpoint_tag="GetBalance")
+            if ok and isinstance(data, dict):
+                inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                if isinstance(inner, dict):
+                    for key in ("amount", "balance", "money", "balanceAmount", "userAmount"):
+                        if key in inner and inner[key] is not None:
+                            try:
+                                return True, float(str(inner[key]).replace(",", "")), "OK"
+                            except ValueError:
+                                pass
+        return False, 0.0, self.last_error or "Balance lookup failed"
 
-        _, data = await self._post_authed("GetBalance", {}, timeout_sec=7.0)
-        amount = self._extract_balance(data)
-        if amount is not None:
-            return True, amount, "OK"
-        msg = str(data.get("msg") or data) if isinstance(data, dict) else str(data)
-        return False, 0.0, msg
-
-    @staticmethod
-    def _extract_balance(data: Dict[str, Any]) -> Optional[float]:
-        if not isinstance(data, dict):
-            return None
-        d = data.get("data")
-        if isinstance(d, dict):
-            for key in ("amount", "balance", "money", "coin"):
-                if key in d and d[key] is not None:
-                    try:
-                        return float(d[key])
-                    except (ValueError, TypeError):
-                        pass
-        for key in ("amount", "balance"):
-            if key in data and data[key] is not None:
-                try:
-                    return float(data[key])
-                except (ValueError, TypeError):
-                    pass
-        return None
-
-    @staticmethod
-    def _extract_issue_from_data(data: Any) -> Optional[str]:
-        if isinstance(data, dict):
-            d1 = data.get("data")
-            d2 = d1.get("data") if isinstance(d1, dict) else None
-            for container in (d2, d1, data):
-                if isinstance(container, dict):
-                    for key in ("issueNumber", "issuenumber", "issue", "period"):
-                        if container.get(key):
-                            return str(container[key])
-        return None
-
-    @staticmethod
-    def _extract_rows_from_data(data: Any) -> List[Any]:
-        rows: List[Any] = []
-        if isinstance(data, dict):
-            d1 = data.get("data")
-            if isinstance(d1, dict):
-                if isinstance(d1.get("gameslist"), list):
-                    rows = d1["gameslist"]
-                elif isinstance(d1.get("list"), list):
-                    rows = d1["list"]
-                else:
-                    d2 = d1.get("data")
-                    if isinstance(d2, dict) and isinstance(d2.get("gameslist"), list):
-                        rows = d2["gameslist"]
-                    elif isinstance(d2, dict) and isinstance(d2.get("list"), list):
-                        rows = d2["list"]
-            elif isinstance(data.get("gameslist"), list):
-                rows = data["gameslist"]
-            elif isinstance(data.get("list"), list):
-                rows = data["list"]
-        return rows
-
-    @staticmethod
-    def _normalize_rows(rows: List[Any]) -> List[Dict[str, Any]]:
-        normalized: List[Dict[str, Any]] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            issue = str(row.get("issueNumber") or row.get("issuenumber") or row.get("issue") or "")
-            raw_num = row.get("number")
-            raw_prem = row.get("premium")
-            if raw_num is None:
-                raw_num = raw_prem or row.get("result")
-            if issue and raw_num is not None:
-                try:
-                    digit = int(str(raw_num).strip()[-1])
-                    prem_digits = "".join(ch for ch in str(raw_prem or "") if ch.isdigit())
-                    if not prem_digits:
-                        prem_digits = str(digit)
-                    prem_5 = prem_digits[-5:].zfill(5)
-                    normalized.append({
-                        "issue": issue,
-                        "number": digit,
-                        "bs": digit_to_bs(digit),
-                        "premium": prem_5,
-                    })
-                except (ValueError, IndexError):
-                    continue
-        return normalized
-
-    async def get_game_issue(self, type_id: int = 13, game_mode: str = "TRX") -> Tuple[bool, str, str]:
-        mode = game_mode.upper()
-        primary_ep = "GetTRXGameIssue" if mode == "TRX" else "GetGameIssue"
-        status, data = await self._post_authed(primary_ep, {"typeId": type_id}, timeout_sec=5.5)
-        self.last_status_code = status
-        issue = self._extract_issue_from_data(data)
-        if issue:
-            return True, issue, "OK"
-        last_msg = str(data.get("msg") or data) if isinstance(data, dict) else str(data)
-        return False, "", last_msg
-
-    async def get_history_list(
+    async def get_history(
         self,
-        type_id: int = 13,
-        page_size: int = 10,
-        game_mode: str = "TRX",
-    ) -> List[Dict[str, Any]]:
-        mode = game_mode.upper()
-        primary_ep = "GetTRXNoaverageEmerdList" if mode == "TRX" else "GetNoaverageEmerdList"
-
-        status, data = await self._post_authed(
-            primary_ep,
-            {"pageSize": page_size, "pageNo": 1, "typeId": type_id},
-            timeout_sec=5.5,
+        type_id: int,
+        page_no: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[bool, List[Dict[str, Any]], str]:
+        """
+        Fetch game history for TRX 1M (type_id=13) or WinGo 30s (type_id=30).
+        """
+        is_trx = int(type_id) == 13
+        endpoints = (
+            [
+                ("/api/webapi/GetTRXNoaverageEMList", "TRX_HISTORY"),
+                ("/api/webapi/GetNoaverageEMList", "WG_HISTORY"),
+            ]
+            if is_trx
+            else [
+                ("/api/webapi/GetNoaverageEMList", "WG_HISTORY"),
+                ("/api/webapi/GetTRXNoaverageEMList", "TRX_HISTORY"),
+            ]
         )
-        self.last_status_code = status
-        if status == 429:
-            self.last_error = "HTTP 429: Rate limit cooldown"
-            return []
 
-        rows = self._extract_rows_from_data(data)
-        if rows:
-            self.last_error = ""
-            return self._normalize_rows(rows)
+        for path, tag in endpoints:
+            payload: Dict[str, Any] = {
+                "typeId": int(type_id),
+                "pageNo": int(page_no),
+                "pageSize": int(page_size),
+                "language": 0,
+                "random": uuid.uuid4().hex[:16],
+                "timestamp": int(time.time()),
+            }
+            payload["signature"] = _sign_payload(payload, self.DEFAULT_SIGN_KEY)
+            ok, data, _ = await self._request_json("POST", path, payload=payload, endpoint_tag=tag)
+            if ok and isinstance(data, dict):
+                code = data.get("code")
+                msg = str(data.get("msg") or data.get("message") or "")
+                inner = data.get("data")
+                rows: List[Dict[str, Any]] = []
+                if isinstance(inner, dict):
+                    for k in ("list", "records", "rows", "data"):
+                        if isinstance(inner.get(k), list):
+                            rows = inner[k]
+                            break
+                elif isinstance(inner, list):
+                    rows = inner
 
-        last_msg = data.get("msg") if isinstance(data, dict) else str(data)
-        self.last_error = f"HTTP {status}: {last_msg or 'empty list'}"
-        return []
+                if rows:
+                    return True, rows, msg or "OK"
+                if code in (0, 200, "0", "200") and isinstance(rows, list):
+                    return True, rows, msg or "OK"
 
-    @staticmethod
-    def _split_chip_and_count(total_amount: int) -> Tuple[int, int]:
-        """Match site chips (100000, 10000, 1000, 100) with exact betCount."""
-        amt = max(100, int(total_amount))
-        for chip in ALLOWED_CHIPS:
-            if amt >= chip and amt % chip == 0:
-                return chip, amt // chip
-        return 100, max(1, amt // 100)
+        return False, [], self.last_error or "History fetch failed"
 
     async def place_bet(
         self,
+        *,
+        type_id: int,
         issue_number: str,
         side: str,
-        amount: int,
-        type_id: int = 13,
-        game_type: int = 2,
-        bet_count: Optional[int] = None,
-        game_mode: str = "TRX",
+        amount: float,
+        mode: str = "REAL",
     ) -> Tuple[bool, str]:
-        if not self.token and not (self.username and self.password):
-            return False, "Not logged in."
+        """
+        Place a Big/Small bet with full debug logging for troubleshooting
+        API responses (including maintenance / payload / token issues).
+        """
+        side_norm = (side or "").strip().upper()
+        # Common mapping: Big -> 2 (or 13), Small -> 1 (or 14) depending on backend
+        select_type = 2 if side_norm in ("B", "BIG") else 1
+        amt_int = max(1, int(round(float(amount))))
+        chip_amount = 100 if amt_int % 100 == 0 else (10 if amt_int % 10 == 0 else 1)
+        computed_count = max(1, amt_int // chip_amount)
 
-        if bet_count is not None:
-            chip_amount = int(amount)
-            computed_count = max(1, int(bet_count))
-        else:
-            chip_amount, computed_count = self._split_chip_and_count(int(amount))
-
-        mode = game_mode.upper()
+        is_trx = int(type_id) == 13
         endpoints = (
-            ("GameTRXBetting", "GameBetting")
-            if mode == "TRX"
-            else ("GameBetting", "GameTRXBetting")
+            ["/api/webapi/GameTRXBetting", "/api/webapi/GameBetting"]
+            if is_trx
+            else ["/api/webapi/GameBetting", "/api/webapi/GameTRXBetting"]
         )
 
-        async with self._bet_lock:
-            await self.ensure_authenticated(force=False)
-            select_type = 13 if side.upper() == "B" else 14
-            last_msg = ""
-            req_timeout = aiohttp.ClientTimeout(total=7.0, connect=3.0)
+        last_msg = "Bet rejected"
+        for ep in endpoints:
+            payload: Dict[str, Any] = {
+                "typeId": int(type_id),
+                "issueNumber": str(issue_number),
+                "selectType": select_type,
+                "betCount": computed_count,
+                "amount": chip_amount,
+                "totalAmount": amt_int,
+                "gameType": int(type_id),
+                "language": 0,
+                "random": uuid.uuid4().hex[:16],
+                "timestamp": int(time.time()),
+            }
+            payload["signature"] = _sign_payload(payload, self.DEFAULT_SIGN_KEY)
 
-            for ep in endpoints:
-                url = f"{BASE_URL}/{ep}"
-                body = self._signed_payload({
-                    "typeId": type_id,
-                    "issuenumber": str(issue_number),
-                    "amount": int(chip_amount),
-                    "betCount": int(computed_count),
-                    "gameType": game_type,
-                    "selectType": select_type,
-                })
+            ok_req, data, status = await self._request_json(
+                "POST", ep, payload=payload, endpoint_tag="GameBetting", max_retries=1
+            )
+            if not ok_req:
+                err_msg = data.get("msg") if isinstance(data, dict) else str(data)
+                print(
+                    f"[BET_DEBUG] ep={ep} mode={mode} typeId={type_id} issue={issue_number} "
+                    f"amt={chip_amount} cnt={computed_count} sel={select_type} status={status} err={err_msg}",
+                    flush=True,
+                )
+                last_msg = str(err_msg or self.last_error or "Request failed")
+                continue
 
-                try:
-                    session = await self._get_session()
-                    async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=req_timeout) as resp:
-                        try:
-                            data = await resp.json(content_type=None)
-                        except Exception:
-                            data = {"raw": await resp.text()}
-                except Exception as exc:
-                    await self.reset_session()
-                    last_msg = f"Timeout/Net: {exc}"
-                    continue
+            code = data.get("code") if isinstance(data, dict) else None
+            msg = (
+                str(data.get("msg") or data.get("message") or data)
+                if isinstance(data, dict)
+                else str(data)
+            )
+            print(
+                f"[BET_DEBUG] ep={ep} mode={mode} typeId={type_id} issue={issue_number} "
+                f"amt={chip_amount} cnt={computed_count} sel={select_type} code={code} msg={msg} raw={data}",
+                flush=True,
+            )
+            last_msg = msg
 
-                code = data.get("code") if isinstance(data, dict) else None
-                msg = str((data.get("msg") or data.get("message") or data)) if isinstance(data, dict) else str(data)
-                last_msg = msg
-                ok = code in (0, 200, "0", "200") or "success" in msg.lower()
-                if ok:
-                    return True, msg
-                if "do not resubmit" in msg.lower() or "amount" in msg.lower():
-                    return False, msg
+            ok = code in (0, 200, "0", "200") or "success" in msg.lower()
+            if ok:
+                return True, msg
+            if "do not resubmit" in msg.lower() or "amount" in msg.lower():
+                return False, msg
 
-            return False, last_msg
+        return False, last_msg
