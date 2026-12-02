@@ -6,6 +6,8 @@ from typing import List, Optional, Tuple
 VIRTUAL_START_BALANCE = 10_000_000.0
 MIN_BET_UNIT = 100
 PAYOUT_MULTIPLIER = 1.96  # 2% fee on 2x payout
+GATE_WINS_REQUIRED = 5
+RECOVERY_WINS_REQUIRED = 4
 
 
 @dataclass
@@ -24,9 +26,17 @@ class BankrollState:
     active_block_idx: int = 0
     block_step_idx: int = 0
 
-    waiting_two_wins_for_next_block: bool = False
+    waiting_gate_for_next_block: bool = False
     signal_wins_collected: int = 0
     recovery_wins_collected: int = 0
+
+    @property
+    def waiting_two_wins_for_next_block(self) -> bool:
+        return self.waiting_gate_for_next_block
+
+    @waiting_two_wins_for_next_block.setter
+    def waiting_two_wins_for_next_block(self, val: bool) -> None:
+        self.waiting_gate_for_next_block = bool(val)
 
     @property
     def current_balance(self) -> float:
@@ -70,11 +80,6 @@ class BankrollState:
         return steps
 
     def _compute_all_block_steps(self, bal: float, steps_len: int) -> List[List[int]]:
-        """
-        Compute exact 1:2:4 blocks (B1, B2, B3) with x:2x:4x steps inside each block
-        plus the scaled fee bump on the final step, guaranteed to fit within balance
-        whenever balance permits at least the minimum 100-unit base.
-        """
         usable = self._floor_hundred(bal)
         if steps_len <= 0:
             steps_len = 1
@@ -82,8 +87,8 @@ class BankrollState:
         if usable < MIN_BET_UNIT:
             return [[0 for _ in range(steps_len)] for _ in range(3)]
 
-        block_parts = (1 << steps_len) - 1  # 3 steps -> 7 parts per block
-        grand_parts = 7 * block_parts       # 1:2:4 across 3 blocks -> 49 parts total
+        block_parts = (1 << steps_len) - 1
+        grand_parts = 7 * block_parts
 
         base_b1 = max(MIN_BET_UNIT, self._floor_hundred(usable / float(grand_parts)))
 
@@ -114,7 +119,7 @@ class BankrollState:
         if force_reset_to_block1:
             self.active_block_idx = 0
             self.block_step_idx = 0
-            self.waiting_two_wins_for_next_block = False
+            self.waiting_gate_for_next_block = False
             self.signal_wins_collected = 0
             self.recovery_wins_collected = 0
         else:
@@ -129,8 +134,8 @@ class BankrollState:
             return None, f"Waiting L{self.entry_start}"
         if signal_level > self.entry_end:
             return None, f"Above L{self.entry_end}"
-        if self.waiting_two_wins_for_next_block:
-            return None, f"Gate {self.signal_wins_collected}/2"
+        if self.waiting_gate_for_next_block:
+            return None, f"Gate {self.signal_wins_collected}/{GATE_WINS_REQUIRED}"
 
         blk_idx = self.active_block_idx
         if blk_idx >= len(self.block_steps):
@@ -151,17 +156,17 @@ class BankrollState:
         return amt, "OK"
 
     def record_signal_win_event(self) -> Optional[str]:
-        if self.waiting_two_wins_for_next_block:
+        if self.waiting_gate_for_next_block:
             self.signal_wins_collected += 1
-            if self.signal_wins_collected >= 2:
-                self.waiting_two_wins_for_next_block = False
+            if self.signal_wins_collected >= GATE_WINS_REQUIRED:
+                self.waiting_gate_for_next_block = False
                 self.signal_wins_collected = 0
                 if self.active_block_idx + 1 < len(self.blocks):
                     self.active_block_idx += 1
                 self.block_step_idx = 0
                 self.recovery_wins_collected = 0
                 return f"Gate cleared -> B{self.active_block_idx + 1}"
-            return f"Gate {self.signal_wins_collected}/2"
+            return f"Gate {self.signal_wins_collected}/{GATE_WINS_REQUIRED}"
         return None
 
     def record_bet_outcome(self, won: bool, bet_amount: int) -> str:
@@ -177,7 +182,7 @@ class BankrollState:
             self.block_step_idx = 0
             if self.active_block_idx in (1, 2):
                 self.recovery_wins_collected += 1
-                if self.recovery_wins_collected >= 4:
+                if self.recovery_wins_collected >= RECOVERY_WINS_REQUIRED:
                     self.active_block_idx = 0
                     self.recovery_wins_collected = 0
                     self.recalculate_blocks(force_reset_to_block1=False)
@@ -196,10 +201,10 @@ class BankrollState:
         if is_last_step_in_range:
             self.block_step_idx = 0
             if self.active_block_idx < len(self.blocks) - 1:
-                self.waiting_two_wins_for_next_block = True
+                self.waiting_gate_for_next_block = True
                 self.signal_wins_collected = 0
                 self.recovery_wins_collected = 0
-                return f"LOSS -{amt:,.2f} (Wait 2W)"
+                return f"LOSS -{amt:,.2f} (Wait {GATE_WINS_REQUIRED}W)"
             self.active_block_idx = 0
             self.recovery_wins_collected = 0
             return f"LOSS -{amt:,.2f} (B3 end)"
