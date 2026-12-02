@@ -332,8 +332,8 @@ class SixLotteryClient:
                     pass
         return None
 
-    async def get_game_issue(self, type_id: int = 13) -> Tuple[bool, str, str]:
-        _, data = await self._post_authed("GetTRXGameIssue", {"typeId": type_id}, timeout=8)
+    @staticmethod
+    def _extract_issue_from_data(data: Any) -> Optional[str]:
         if isinstance(data, dict):
             d1 = data.get("data")
             d2 = d1.get("data") if isinstance(d1, dict) else None
@@ -341,17 +341,11 @@ class SixLotteryClient:
                 if isinstance(container, dict):
                     for key in ("issueNumber", "issuenumber", "issue", "period"):
                         if container.get(key):
-                            return True, str(container[key]), "OK"
-        msg = str(data.get("msg") or data) if isinstance(data, dict) else str(data)
-        return False, "", msg
+                            return str(container[key])
+        return None
 
-    async def get_history_list(self, type_id: int = 13, page_size: int = 10) -> List[Dict[str, Any]]:
-        status, data = await self._post_authed(
-            "GetTRXNoaverageEmerdList",
-            {"pageSize": page_size, "pageNo": 1, "typeId": type_id},
-            timeout=8,
-        )
-
+    @staticmethod
+    def _extract_rows_from_data(data: Any) -> List[Any]:
         rows: List[Any] = []
         if isinstance(data, dict):
             d1 = data.get("data")
@@ -370,13 +364,10 @@ class SixLotteryClient:
                 rows = data["gameslist"]
             elif isinstance(data.get("list"), list):
                 rows = data["list"]
+        return rows
 
-        if not rows:
-            msg = data.get("msg") if isinstance(data, dict) else str(data)
-            self.last_error = f"HTTP {status}: {msg or 'empty list'}"
-            return []
-
-        self.last_error = ""
+    @staticmethod
+    def _normalize_rows(rows: List[Any]) -> List[Dict[str, Any]]:
         normalized: List[Dict[str, Any]] = []
         for row in rows:
             if not isinstance(row, dict):
@@ -397,6 +388,53 @@ class SixLotteryClient:
                     continue
         return normalized
 
+    async def get_game_issue(self, type_id: int = 13, game_mode: str = "TRX") -> Tuple[bool, str, str]:
+        mode = game_mode.upper()
+        endpoints = (
+            ("GetTRXGameIssue", "GetGameIssue")
+            if mode == "TRX"
+            else ("GetGameIssue", "GetTRXGameIssue")
+        )
+        last_msg = ""
+        for ep in endpoints:
+            _, data = await self._post_authed(ep, {"typeId": type_id}, timeout=8)
+            issue = self._extract_issue_from_data(data)
+            if issue:
+                return True, issue, "OK"
+            last_msg = str(data.get("msg") or data) if isinstance(data, dict) else str(data)
+        return False, "", last_msg
+
+    async def get_history_list(
+        self,
+        type_id: int = 13,
+        page_size: int = 10,
+        game_mode: str = "TRX",
+    ) -> List[Dict[str, Any]]:
+        mode = game_mode.upper()
+        endpoints = (
+            ("GetTRXNoaverageEmerdList", "GetNoaverageEmerdList")
+            if mode == "TRX"
+            else ("GetNoaverageEmerdList", "GetTRXNoaverageEmerdList")
+        )
+        last_status = 0
+        last_msg = ""
+
+        for ep in endpoints:
+            status, data = await self._post_authed(
+                ep,
+                {"pageSize": page_size, "pageNo": 1, "typeId": type_id},
+                timeout=8,
+            )
+            last_status = status
+            rows = self._extract_rows_from_data(data)
+            if rows:
+                self.last_error = ""
+                return self._normalize_rows(rows)
+            last_msg = data.get("msg") if isinstance(data, dict) else str(data)
+
+        self.last_error = f"HTTP {last_status}: {last_msg or 'empty list'}"
+        return []
+
     @staticmethod
     def _split_chip_and_count(total_amount: int) -> Tuple[int, int]:
         """Match site chips (100000, 10000, 1000, 100) with exact betCount."""
@@ -414,6 +452,7 @@ class SixLotteryClient:
         type_id: int = 13,
         game_type: int = 2,
         bet_count: Optional[int] = None,
+        game_mode: str = "TRX",
     ) -> Tuple[bool, str]:
         if not self.token and not (self.username and self.password):
             return False, "Not logged in."
@@ -424,28 +463,43 @@ class SixLotteryClient:
         else:
             chip_amount, computed_count = self._split_chip_and_count(int(amount))
 
+        mode = game_mode.upper()
+        endpoints = (
+            ("GameTRXBetting", "GameBetting")
+            if mode == "TRX"
+            else ("GameBetting", "GameTRXBetting")
+        )
+
         async with self._bet_lock:
             await self.ensure_authenticated(force=False)
             session = await self._get_session()
-            url = f"{BASE_URL}/GameTRXBetting"
             select_type = 13 if side.upper() == "B" else 14
+            last_msg = ""
 
-            body = self._signed_payload({
-                "typeId": type_id,
-                "issuenumber": str(issue_number),
-                "amount": int(chip_amount),
-                "betCount": int(computed_count),
-                "gameType": game_type,
-                "selectType": select_type,
-            })
+            for ep in endpoints:
+                url = f"{BASE_URL}/{ep}"
+                body = self._signed_payload({
+                    "typeId": type_id,
+                    "issuenumber": str(issue_number),
+                    "amount": int(chip_amount),
+                    "betCount": int(computed_count),
+                    "gameType": game_type,
+                    "selectType": select_type,
+                })
 
-            async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=10) as resp:
-                try:
-                    data = await resp.json(content_type=None)
-                except Exception:
-                    data = {"raw": await resp.text()}
+                async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=10) as resp:
+                    try:
+                        data = await resp.json(content_type=None)
+                    except Exception:
+                        data = {"raw": await resp.text()}
 
-            code = data.get("code") if isinstance(data, dict) else None
-            msg = str((data.get("msg") or data.get("message") or data)) if isinstance(data, dict) else str(data)
-            ok = code in (0, 200, "0", "200") or "success" in msg.lower()
-            return ok, msg
+                code = data.get("code") if isinstance(data, dict) else None
+                msg = str((data.get("msg") or data.get("message") or data)) if isinstance(data, dict) else str(data)
+                last_msg = msg
+                ok = code in (0, 200, "0", "200") or "success" in msg.lower()
+                if ok:
+                    return True, msg
+                if "do not resubmit" in msg.lower() or "amount" in msg.lower():
+                    return False, msg
+
+            return False, last_msg
