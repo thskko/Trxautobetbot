@@ -17,6 +17,7 @@ USER_AGENT = (
 )
 DEFAULT_DEVICE_ID = "4edecdcc93e2ac82ff6a580f1ccf85c3"
 EXCLUDED_SIGN_KEYS = {"signature", "track", "xosoBettingData", "timestamp"}
+ALLOWED_CHIPS = (100000, 10000, 1000, 100)
 
 
 def digit_to_bs(digit: int) -> str:
@@ -396,6 +397,15 @@ class SixLotteryClient:
                     continue
         return normalized
 
+    @staticmethod
+    def _split_chip_and_count(total_amount: int) -> Tuple[int, int]:
+        """Match site chips (100000, 10000, 1000, 100) with exact betCount."""
+        amt = max(100, int(total_amount))
+        for chip in ALLOWED_CHIPS:
+            if amt >= chip and amt % chip == 0:
+                return chip, amt // chip
+        return 100, max(1, amt // 100)
+
     async def place_bet(
         self,
         issue_number: str,
@@ -408,8 +418,11 @@ class SixLotteryClient:
         if not self.token and not (self.username and self.password):
             return False, "Not logged in."
 
-        unit_price = max(1, int(os.getenv("BET_UNIT_PRICE", "100")))
-        computed_count = bet_count if bet_count is not None else max(1, int(amount) // unit_price)
+        if bet_count is not None:
+            chip_amount = int(amount)
+            computed_count = max(1, int(bet_count))
+        else:
+            chip_amount, computed_count = self._split_chip_and_count(int(amount))
 
         async with self._bet_lock:
             await self.ensure_authenticated(force=False)
@@ -420,7 +433,7 @@ class SixLotteryClient:
             body = self._signed_payload({
                 "typeId": type_id,
                 "issuenumber": str(issue_number),
-                "amount": int(amount),
+                "amount": int(chip_amount),
                 "betCount": int(computed_count),
                 "gameType": game_type,
                 "selectType": select_type,
