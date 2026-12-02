@@ -584,8 +584,11 @@ async def safe_send_message(
         except RetryAfter as rf:
             wait_s = min(float(getattr(rf, "retry_after", 2.0)), 5.0)
             await asyncio.sleep(wait_s)
-        except (asyncio.TimeoutError, TelegramError, Exception) as exc:
+        except (asyncio.TimeoutError, TelegramError) as exc:
             print(f"[TG SEND] Attempt {attempt + 1} error ({chat_id}): {exc}", flush=True)
+            await asyncio.sleep(0.5)
+        except Exception as exc:
+            print(f"[TG SEND] Unknown error ({chat_id}): {exc}", flush=True)
             await asyncio.sleep(0.5)
     return False
 
