@@ -1,6 +1,7 @@
 import asyncio
 import math
 import os
+import random
 from typing import Dict, List, Optional, Tuple
 from aiohttp import web
 from telegram import BotCommand, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
@@ -69,262 +70,370 @@ DASH = "\u2014"
 ENDASH = "\u2013"
 
 
-class ZeroSkipEnsemble:
+def _log_half_sum(x: float, y: float) -> float:
+    """Numerically stable log(0.5 * exp(x) + 0.5 * exp(y))."""
+    m = x if x > y else y
+    return m + math.log(0.5 * (math.exp(x - m) + math.exp(y - m)))
+
+
+def _clamp_prob(p: float, eps: float = 0.04) -> float:
+    if p < eps:
+        return eps
+    if p > 1.0 - eps:
+        return 1.0 - eps
+    return p
+
+
+def _logit(p: float) -> float:
+    pc = _clamp_prob(p)
+    return math.log(pc / (1.0 - pc))
+
+
+def _sigmoid(x: float) -> float:
+    if x > 12.0:
+        return 1.0 / (1.0 + math.exp(-12.0))
+    if x < -12.0:
+        return 1.0 / (1.0 + math.exp(12.0))
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+class ContextTreeWeighting:
     """
-    Zero-Skip 6-Engine Online Auto-Weighting Ensemble built on a
-    Digit-Magnitude Synthetic Price Curve (delta = digit - 4.5).
+    Exact Log-Space Context-Tree Weighting (Willems 1995) over a bounded sliding window.
+    Mixes all pattern depths 0..D via Krichevsky-Trofimov (KT) Bayesian weighting.
     """
 
-    ENGINE_NAMES = (
-        "smc",
-        "zscore_sweep",
-        "ha_ema",
-        "regime",
-        "ngram",
-        "gravity",
-    )
+    def __init__(self, depth: int = 10, window: int = 200) -> None:
+        self.depth = depth
+        self.window = window
 
-    def __init__(self, max_history: int = 200) -> None:
+    def predict_prob_big(self, bits: List[int]) -> float:
+        seq = bits[-self.window :]
+        n = len(seq)
+        if n < 3:
+            return 0.5
+
+        d = min(self.depth, n - 1)
+        # node -> [count_s, count_b, log_pe, log_pw]
+        nodes: Dict[str, List[float]] = {}
+
+        for t in range(d, n):
+            x = seq[t]
+            ctx = "".join("1" if seq[t - 1 - j] == 1 else "0" for j in range(d))
+            for k in range(d, -1, -1):
+                key = ctx[:k]
+                node = nodes.get(key)
+                if node is None:
+                    a, b, log_pe = 0.0, 0.0, 0.0
+                else:
+                    a, b, log_pe = node[0], node[1], node[2]
+
+                kt_p = (b + 0.5) / (a + b + 1.0) if x == 1 else (a + 0.5) / (a + b + 1.0)
+                log_pe += math.log(kt_p)
+                if x == 1:
+                    b += 1.0
+                else:
+                    a += 1.0
+
+                if k == d:
+                    log_pw = log_pe
+                else:
+                    c0 = nodes.get(key + "0")
+                    c1 = nodes.get(key + "1")
+                    lp0 = c0[3] if c0 is not None else 0.0
+                    lp1 = c1[3] if c1 is not None else 0.0
+                    log_pw = _log_half_sum(log_pe, lp0 + lp1)
+
+                nodes[key] = [a, b, log_pe, log_pw]
+
+        cur_ctx = "".join("1" if seq[n - 1 - j] == 1 else "0" for j in range(d))
+
+        def simulate_root_log_pw(hyp_x: int) -> float:
+            hyp_child_pw = 0.0
+            for k in range(d, -1, -1):
+                key = cur_ctx[:k]
+                node = nodes.get(key)
+                if node is None:
+                    a, b, log_pe = 0.0, 0.0, 0.0
+                else:
+                    a, b, log_pe = node[0], node[1], node[2]
+
+                kt_p = (b + 0.5) / (a + b + 1.0) if hyp_x == 1 else (a + 0.5) / (a + b + 1.0)
+                hyp_pe = log_pe + math.log(kt_p)
+
+                if k == d:
+                    hyp_pw = hyp_pe
+                else:
+                    child_bit = cur_ctx[k]
+                    sib_bit = "1" if child_bit == "0" else "0"
+                    sib_node = nodes.get(key + sib_bit)
+                    sib_pw = sib_node[3] if sib_node is not None else 0.0
+                    hyp_pw = _log_half_sum(hyp_pe, hyp_child_pw + sib_pw)
+
+                hyp_child_pw = hyp_pw
+            return hyp_child_pw
+
+        log_r1 = simulate_root_log_pw(1)
+        log_r0 = simulate_root_log_pw(0)
+        return _sigmoid(log_r1 - log_r0)
+
+
+class PremiumEchoStateNetwork:
+    """
+    Pure-Python Echo State Reservoir Network with Online Recursive Least Squares (RLS).
+    Processes the full 5-digit `premium` trajectory (e.g. '63677') plus digit deltas.
+    """
+
+    def __init__(
+        self,
+        reservoir_size: int = 24,
+        leaking_rate: float = 0.35,
+        spectral_radius: float = 0.85,
+        rls_lambda: float = 0.96,
+        seed: int = 42,
+    ) -> None:
+        self.n_res = reservoir_size
+        self.n_in = 11  # 5 normalized premium digits + 5 deltas + 1 bias
+        self.alpha = leaking_rate
+        self.rls_lambda = rls_lambda
+        self.seed = seed
+        self.spectral_radius = spectral_radius
+
+        self._init_weights()
+        self.reset_state()
+
+    def _init_weights(self) -> None:
+        rng = random.Random(self.seed)
+        self.w_in: List[List[float]] = [
+            [rng.uniform(-0.45, 0.45) for _ in range(self.n_in)]
+            for _ in range(self.n_res)
+        ]
+
+        # Sparse reservoir matrix scaled to target spectral radius via power iteration
+        raw_w: List[List[float]] = [
+            [rng.uniform(-1.0, 1.0) if rng.random() < 0.25 else 0.0 for _ in range(self.n_res)]
+            for _ in range(self.n_res)
+        ]
+        vec = [rng.uniform(-1.0, 1.0) for _ in range(self.n_res)]
+        est_sr = 1.0
+        for _ in range(18):
+            nxt = [sum(raw_w[i][j] * vec[j] for j in range(self.n_res)) for i in range(self.n_res)]
+            norm = math.sqrt(sum(v * v for v in nxt))
+            if norm < 1e-9:
+                est_sr = 1.0
+                break
+            est_sr = norm
+            vec = [v / norm for v in nxt]
+
+        scale = self.spectral_radius / max(est_sr, 1e-6)
+        self.w_res: List[List[float]] = [
+            [val * scale for val in row] for row in raw_w
+        ]
+
+    def reset_state(self) -> None:
+        self.state: List[float] = [0.0 for _ in range(self.n_res)]
+        self.prev_norm_digits: List[float] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        self.has_prev: bool = False
+        self.last_z: Optional[List[float]] = None
+
+        m = self.n_res + 1
+        self.w_out: List[float] = [0.0 for _ in range(m)]
+        self._reset_rls_matrix()
+
+    def _reset_rls_matrix(self) -> None:
+        m = self.n_res + 1
+        self.p_mat: List[List[float]] = [
+            [8.0 if i == j else 0.0 for j in range(m)] for i in range(m)
+        ]
+
+    @staticmethod
+    def _parse_five_digits(digit: int, premium: str) -> List[float]:
+        cleaned = "".join(ch for ch in str(premium or "") if ch.isdigit())
+        if not cleaned:
+            cleaned = str(int(digit) % 10)
+        five = cleaned[-5:].zfill(5)
+        return [(int(ch) - 4.5) / 4.5 for ch in five]
+
+    def push_observation(self, digit: int, premium: str) -> None:
+        norm_d = self._parse_five_digits(digit, premium)
+        if self.has_prev:
+            deltas = [norm_d[i] - self.prev_norm_digits[i] for i in range(5)]
+        else:
+            deltas = [0.0, 0.0, 0.0, 0.0, 0.0]
+            self.has_prev = True
+        self.prev_norm_digits = norm_d
+
+        u_t = norm_d + deltas + [1.0]
+        prev_x = self.state
+        new_x: List[float] = []
+        a = self.alpha
+        one_minus_a = 1.0 - a
+
+        for i in range(self.n_res):
+            in_sum = sum(self.w_in[i][j] * u_t[j] for j in range(self.n_in))
+            rec_sum = sum(self.w_res[i][j] * prev_x[j] for j in range(self.n_res))
+            val = math.tanh(in_sum + rec_sum)
+            new_x.append(one_minus_a * prev_x[i] + a * val)
+
+        self.state = new_x
+
+    def predict_prob_big(self) -> float:
+        z = self.state + [1.0]
+        self.last_z = z
+        raw_score = sum(self.w_out[i] * z[i] for i in range(len(z)))
+        raw_score = max(-3.0, min(3.0, raw_score))
+        return _sigmoid(1.8 * raw_score)
+
+    def update_rls(self, actual_bit: int) -> None:
+        if self.last_z is None:
+            return
+        z = self.last_z
+        m = len(z)
+        y = 1.0 if actual_bit == 1 else -1.0
+
+        pz = [sum(self.p_mat[i][j] * z[j] for j in range(m)) for i in range(m)]
+        denom = self.rls_lambda + sum(z[i] * pz[i] for i in range(m))
+        if denom < 1e-9:
+            self._reset_rls_matrix()
+            return
+
+        k_gain = [v / denom for v in pz]
+        pred = sum(self.w_out[i] * z[i] for i in range(m))
+        err = y - pred
+
+        for i in range(m):
+            self.w_out[i] = max(-4.0, min(4.0, self.w_out[i] + k_gain[i] * err))
+
+        inv_lam = 1.0 / self.rls_lambda
+        trace = 0.0
+        for i in range(m):
+            ki = k_gain[i]
+            row = self.p_mat[i]
+            for j in range(m):
+                row[j] = (row[j] - ki * pz[j]) * inv_lam
+            trace += row[i]
+
+        # Numerical stability guard for 24/7 operation
+        if trace > 50_000.0 or trace <= 0.0 or math.isnan(trace):
+            self._reset_rls_matrix()
+
+
+class UniversalInfoCore:
+    """
+    Universal Information-Theoretic Core:
+    - ctw_fast : Exact Context-Tree Weighting (Depth 6, Window 60)
+    - ctw_deep : Exact Context-Tree Weighting (Depth 10, Window 200)
+    - esn_5d   : 5-Digit `premium` Echo State Network + Online RLS
+    Fused via Fixed-Share Log-Loss Meta-Weighting in Log-Odds space.
+    """
+
+    CORE_NAMES = ("ctw_fast", "ctw_deep", "esn_5d")
+
+    def __init__(self, max_history: int = 250) -> None:
         self.max_history = max_history
+        self.bits: List[int] = []
         self.digits: List[int] = []
-        self.bs_list: List[str] = []
-        self.curve: List[float] = []
 
-        self.weights: Dict[str, float] = {name: 1.0 for name in self.ENGINE_NAMES}
-        self.last_votes: Dict[str, int] = {}
+        self.ctw_fast = ContextTreeWeighting(depth=6, window=60)
+        self.ctw_deep = ContextTreeWeighting(depth=10, window=200)
+        self.esn_5d = PremiumEchoStateNetwork(reservoir_size=24, seed=42)
+
+        self.meta_weights: Dict[str, float] = {k: 1.0 / 3.0 for k in self.CORE_NAMES}
+        self.last_core_probs: Dict[str, float] = {k: 0.5 for k in self.CORE_NAMES}
+        self.last_fused_prob: float = 0.5
         self.last_pred_side: Optional[str] = None
         self.last_confidence: int = 50
-        self.last_top_engine: str = "smc"
+        self.last_top_engine: str = "ctw_fast"
 
         self.recent_outcomes: List[bool] = []
         self.total_live_preds: int = 0
         self.total_live_wins: int = 0
         self.is_warmed_up: bool = False
 
-    @staticmethod
-    def _digit_to_bs(digit: int) -> str:
-        return "B" if int(digit) >= 5 else "S"
-
-    def push_digit(self, digit: int) -> None:
+    def push_result(self, digit: int, premium: str = "") -> None:
         d = int(digit) % 10
-        delta = d - 4.5
-        prev_val = self.curve[-1] if self.curve else 0.0
-
+        bit = 1 if d >= 5 else 0
         self.digits.append(d)
-        self.bs_list.append(self._digit_to_bs(d))
-        self.curve.append(prev_val + delta)
-
-        if len(self.digits) > self.max_history:
+        self.bits.append(bit)
+        if len(self.bits) > self.max_history:
+            self.bits.pop(0)
             self.digits.pop(0)
-            self.bs_list.pop(0)
-            self.curve.pop(0)
+
+        self.esn_5d.push_observation(d, premium)
 
     def warmup(self, history_oldest_to_newest: List[Dict[str, object]]) -> None:
+        self.bits.clear()
         self.digits.clear()
-        self.bs_list.clear()
-        self.curve.clear()
-        self.weights = {name: 1.0 for name in self.ENGINE_NAMES}
-        self.last_votes.clear()
+        self.esn_5d.reset_state()
+        self.meta_weights = {k: 1.0 / 3.0 for k in self.CORE_NAMES}
+        self.last_core_probs = {k: 0.5 for k in self.CORE_NAMES}
 
         if not history_oldest_to_newest:
             self.is_warmed_up = True
             return
 
-        seed_count = min(5, len(history_oldest_to_newest))
+        seed_count = min(6, len(history_oldest_to_newest))
         for item in history_oldest_to_newest[:seed_count]:
-            self.push_digit(int(item["number"]))
+            self.push_result(int(item["number"]), str(item.get("premium", "")))
 
         for item in history_oldest_to_newest[seed_count:]:
             self.predict()
             actual_bs = str(item["bs"])
             self.update_weights(actual_bs, track_live_stats=False)
-            self.push_digit(int(item["number"]))
+            self.push_result(int(item["number"]), str(item.get("premium", "")))
 
         self.is_warmed_up = True
 
-    def _build_candles(self, size: int = 3) -> List[Tuple[float, float, float, float]]:
-        n = len(self.curve)
-        if n < size:
-            if n == 0:
-                return []
-            return [(0.0, max(self.curve), min(self.curve), self.curve[-1])]
-
-        start = n % size
-        candles: List[Tuple[float, float, float, float]] = []
-        for idx in range(start, n, size):
-            seg = self.curve[idx : idx + size]
-            o = self.curve[idx - 1] if idx > 0 else seg[0] - (self.digits[idx] - 4.5)
-            h = max(o, max(seg))
-            l = min(o, min(seg))
-            c = seg[-1]
-            candles.append((o, h, l, c))
-        return candles
-
-    def _vote_smc(self) -> int:
-        candles = self._build_candles(size=3)
-        if len(candles) < 3:
-            return 1 if (self.digits and self.digits[-1] >= 5) else -1
-
-        swing_highs: List[float] = []
-        swing_lows: List[float] = []
-        for i in range(1, len(candles) - 1):
-            if candles[i][1] >= candles[i - 1][1] and candles[i][1] >= candles[i + 1][1]:
-                swing_highs.append(candles[i][1])
-            if candles[i][2] <= candles[i - 1][2] and candles[i][2] <= candles[i + 1][2]:
-                swing_lows.append(candles[i][2])
-
-        o, h, l, c = candles[-1]
-        if swing_highs and c > swing_highs[-1]:
-            return 1
-        if swing_lows and c < swing_lows[-1]:
-            return -1
-
-        if swing_highs and swing_lows:
-            mid = (swing_highs[-1] + swing_lows[-1]) / 2.0
-            if c > mid and c >= o:
-                return 1
-            if c < mid and c <= o:
-                return -1
-
-        return 1 if (c - o) >= 0 else -1
-
-    def _vote_zscore_sweep(self) -> int:
-        window = self.curve[-20:]
-        if len(window) < 4:
-            return -1 if (self.digits and self.digits[-1] >= 5) else 1
-
-        mean = sum(window) / len(window)
-        var = sum((x - mean) ** 2 for x in window) / len(window)
-        std = math.sqrt(var)
-        z = (window[-1] - mean) / std if std > 1e-6 else 0.0
-
-        last_d = self.digits[-1]
-        if z >= 1.5 or (z >= 0.8 and last_d >= 8):
-            return -1
-        if z <= -1.5 or (z <= -0.8 and last_d <= 1):
-            return 1
-
-        return -1 if z > 0 else 1
-
-    def _vote_ha_ema(self) -> int:
-        if len(self.curve) < 4:
-            return 1 if (self.digits and self.digits[-1] >= 5) else -1
-
-        def calc_ema(values: List[float], span: int) -> float:
-            alpha = 2.0 / (span + 1.0)
-            ema = values[0]
-            for v in values[1:]:
-                ema = alpha * v + (1.0 - alpha) * ema
-            return ema
-
-        fast = calc_ema(self.curve[-25:], 3)
-        slow = calc_ema(self.curve[-25:], 8)
-        ema_dir = fast - slow
-
-        candles = self._build_candles(size=3)
-        ha_dir = 0.0
-        if candles:
-            ha_open = (candles[0][0] + candles[0][3]) / 2.0
-            ha_close = sum(candles[0]) / 4.0
-            for o, h, l, c in candles[1:]:
-                ha_open = (ha_open + ha_close) / 2.0
-                ha_close = (o + h + l + c) / 4.0
-            ha_dir = ha_close - ha_open
-
-        combined = ema_dir + 0.5 * ha_dir
-        return 1 if combined >= 0 else -1
-
-    def _vote_regime(self) -> int:
-        recent = self.bs_list[-21:]
-        if len(recent) < 3:
-            return 1 if (recent and recent[-1] == "B") else -1
-
-        same = 0
-        flip = 0
-        for i in range(1, len(recent)):
-            if recent[i] == recent[i - 1]:
-                same += 1
-            else:
-                flip += 1
-
-        last_val = 1 if recent[-1] == "B" else -1
-        return last_val if same >= flip else -last_val
-
-    def _vote_ngram(self) -> int:
-        seq = self.bs_list
-        n = len(seq)
-        for k in (4, 3, 2):
-            if n <= k + 1:
-                continue
-            target = seq[-k:]
-            score_b = 0.0
-            score_s = 0.0
-            for i in range(n - k - 1):
-                if seq[i : i + k] == target:
-                    recency = (i + 1) / float(n)
-                    nxt = seq[i + k]
-                    if nxt == "B":
-                        score_b += recency
-                    else:
-                        score_s += recency
-            if score_b != score_s:
-                return 1 if score_b > score_s else -1
-
-        return 1 if (seq and seq[-1] == "S") else -1
-
-    def _vote_gravity(self) -> int:
-        if not self.digits:
-            return 1
-        med = self.digits[-10:]
-        short = self.digits[-3:]
-        med_drift = sum(d - 4.5 for d in med) / len(med)
-        short_drift = sum(d - 4.5 for d in short) / len(short)
-
-        if med_drift > 0.25 and short_drift > 0:
-            return 1
-        if med_drift < -0.25 and short_drift < 0:
-            return -1
-        return 1 if (short_drift + 0.4 * med_drift) >= 0 else -1
-
     def predict(self) -> Tuple[str, int, str]:
-        votes = {
-            "smc": self._vote_smc(),
-            "zscore_sweep": self._vote_zscore_sweep(),
-            "ha_ema": self._vote_ha_ema(),
-            "regime": self._vote_regime(),
-            "ngram": self._vote_ngram(),
-            "gravity": self._vote_gravity(),
+        p_fast = _clamp_prob(self.ctw_fast.predict_prob_big(self.bits))
+        p_deep = _clamp_prob(self.ctw_deep.predict_prob_big(self.bits))
+        p_esn = _clamp_prob(self.esn_5d.predict_prob_big())
+
+        probs = {
+            "ctw_fast": p_fast,
+            "ctw_deep": p_deep,
+            "esn_5d": p_esn,
         }
-        self.last_votes = votes
+        self.last_core_probs = probs
 
-        total_weight = sum(self.weights.values()) or 1.0
-        weighted_score = sum(self.weights[k] * votes[k] for k in self.ENGINE_NAMES)
+        total_w = sum(self.meta_weights.values()) or 1.0
+        fused_logit = sum(
+            (self.meta_weights[k] / total_w) * _logit(probs[k])
+            for k in self.CORE_NAMES
+        )
+        p_final = _sigmoid(fused_logit)
+        self.last_fused_prob = p_final
 
-        top_engine = max(self.ENGINE_NAMES, key=lambda k: self.weights[k])
+        top_engine = max(self.CORE_NAMES, key=lambda k: self.meta_weights[k])
         self.last_top_engine = top_engine
 
-        if weighted_score > 0:
-            side = "B"
-        elif weighted_score < 0:
-            side = "S"
-        else:
-            side = "B" if votes[top_engine] >= 0 else "S"
-
-        confidence = int(round(50.0 + (abs(weighted_score) / total_weight) * 50.0))
+        side = "B" if p_final >= 0.5 else "S"
+        confidence = int(round(max(p_final, 1.0 - p_final) * 100.0))
         self.last_pred_side = side
         self.last_confidence = confidence
         return side, confidence, top_engine
 
     def update_weights(self, actual_bs: str, track_live_stats: bool = True) -> None:
-        if not self.last_votes:
-            return
-        actual_val = 1 if actual_bs == "B" else -1
+        actual_bit = 1 if actual_bs == "B" else 0
 
-        for name, vote in self.last_votes.items():
-            if vote == actual_val:
-                self.weights[name] = min(3.0, self.weights[name] * 1.15)
-            else:
-                self.weights[name] = max(0.2, self.weights[name] * 0.85)
+        # 1. Online RLS update for 5-Digit Echo State Network
+        self.esn_5d.update_rls(actual_bit)
+
+        # 2. Fixed-Share Log-Loss meta-weight update across CTW-Fast, CTW-Deep, ESN-5D
+        eta = 1.4
+        share_alpha = 0.08
+        unnorm: Dict[str, float] = {}
+        for k in self.CORE_NAMES:
+            p_b = _clamp_prob(self.last_core_probs.get(k, 0.5))
+            p_actual = p_b if actual_bit == 1 else (1.0 - p_b)
+            loss = -math.log(p_actual)
+            unnorm[k] = self.meta_weights[k] * math.exp(-eta * loss)
+
+        pool = sum(unnorm.values()) or 1.0
+        n_cores = float(len(self.CORE_NAMES))
+        for k in self.CORE_NAMES:
+            norm_w = unnorm[k] / pool
+            self.meta_weights[k] = (1.0 - share_alpha) * norm_w + (share_alpha / n_cores)
 
         if track_live_stats and self.last_pred_side is not None:
             won = (actual_bs == self.last_pred_side)
@@ -343,6 +452,12 @@ class ZeroSkipEnsemble:
         pct = int(round((wins / total) * 100.0))
         return f"{pct}%"
 
+    def get_core_snapshot(self) -> str:
+        pf = int(round(self.last_core_probs.get("ctw_fast", 0.5) * 100))
+        pd = int(round(self.last_core_probs.get("ctw_deep", 0.5) * 100))
+        pe = int(round(self.last_core_probs.get("esn_5d", 0.5) * 100))
+        return f"CTWf:{pf}% CTWd:{pd}% ESN:{pe}%"
+
 
 class GameStreamState:
     def __init__(self, game_key: str, label: str, type_id: int, channel_id: int) -> None:
@@ -350,7 +465,7 @@ class GameStreamState:
         self.label = label
         self.type_id = type_id
         self.channel_id = channel_id
-        self.strategy = ZeroSkipEnsemble(max_history=200)
+        self.strategy = UniversalInfoCore(max_history=250)
         self.current_side: str = "B"
         self.current_step: int = 1
         self.last_processed_issue: Optional[str] = None
@@ -509,6 +624,7 @@ def format_full_info() -> str:
 
     wr_str = s.strategy.get_winrate_compact()
     top_eng = s.strategy.last_top_engine
+    core_snap = s.strategy.get_core_snapshot()
 
     block_lines: List[str] = []
     for idx, steps in enumerate(b.block_steps):
@@ -519,9 +635,10 @@ def format_full_info() -> str:
     blocks_block = "\n".join(block_lines)
 
     return (
-        f"{CHART_ICON} INFO\n"
+        f"{CHART_ICON} INFO (CTW + 5D-ESN)\n"
         f"{GAME_ICON} Game: {s.label} | {BOT_ICON} {b.mode} ({run_short}) | {ANTENNA_ICON} Sig: {sig_short} ({other_key}:{other_sig})\n"
         f"{TREND_ICON} WR: {wr_str} ({top_eng}) | {PIN_ICON} Rng: L{b.entry_start}{ENDASH}L{b.entry_end}\n"
+        f"{BOT_ICON} Core P(B): {core_snap}\n"
         f"{MONEY_ICON} Bal: {b.current_balance:,.2f} | {CASH_ICON} P/L: {b.session_net_pnl:+,.2f} | {BET_ICON} Tgt: {tgt_str}\n\n"
         f"{blocks_block}"
     )
@@ -932,7 +1049,7 @@ async def process_new_result(
     history_map = {str(item["issue"]): str(item["bs"]) for item in history}
     is_active_bet_game = (engine.active_game == stream.game_key)
 
-    # 1. Verify previous signal against its EXACT period result & update ensemble weights
+    # 1. Verify previous signal against its EXACT period result & update CTW/ESN meta-weights
     if stream.latest_signal is not None:
         prev_issue = str(stream.latest_signal["issue"])
         prev_side = str(stream.latest_signal["side"])
@@ -957,7 +1074,7 @@ async def process_new_result(
             else:
                 stream.current_step += 1
 
-    # 2. Push newly completed digits (oldest -> newest) into the Synthetic Price Curve
+    # 2. Push newly completed results (digit + 5-digit premium) oldest -> newest
     if not stream.strategy.is_warmed_up:
         stream.strategy.warmup(list(reversed(history)))
     else:
@@ -967,7 +1084,7 @@ async def process_new_result(
                 break
             new_items.append(item)
         for item in reversed(new_items):
-            stream.strategy.push_digit(int(item["number"]))
+            stream.strategy.push_result(int(item["number"]), str(item.get("premium", "")))
 
     # 3. Verify active bet against its EXACT period result & send outcome alert
     if is_active_bet_game and engine.autobet_running and engine.active_bet_record:
@@ -1018,7 +1135,7 @@ async def process_new_result(
                     refresh_menu=True,
                 )
 
-    # 4. Predict next side with Zero-Skip 6-Engine Ensemble (Dynamic Side + Step)
+    # 4. Predict next side with Universal Info Core (CTW + 5-Digit ESN-RLS)
     next_side, confidence, top_engine = stream.strategy.predict()
     stream.current_side = next_side
 
@@ -1035,7 +1152,7 @@ async def process_new_result(
         "top_engine": top_engine,
     }
 
-    fire_badge = f" {FIRE_ICON}" if confidence >= 75 else ""
+    fire_badge = f" {FIRE_ICON}" if confidence >= 60 else ""
     if stream.channel_id:
         await signal_bot_app.bot.send_message(
             chat_id=stream.channel_id,
@@ -1119,7 +1236,7 @@ async def poll_game_loop(
                 if not ok:
                     stream.signal_status = f"Auth Error: {engine.signal_client.last_error}"
 
-            fetch_size = 50 if not stream.strategy.is_warmed_up else 10
+            fetch_size = 100 if not stream.strategy.is_warmed_up else 10
             history = await engine.signal_client.get_history_list(
                 type_id=stream.type_id,
                 page_size=fetch_size,
