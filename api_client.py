@@ -99,13 +99,21 @@ class SixLotteryClient:
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
-            self._session = aiohttp.ClientSession(connector=connector)
+            connector = aiohttp.TCPConnector(limit=25, ttl_dns_cache=300, force_close=False)
+            default_timeout = aiohttp.ClientTimeout(total=8.0, connect=3.5, sock_read=5.0)
+            self._session = aiohttp.ClientSession(connector=connector, timeout=default_timeout)
         return self._session
 
+    async def reset_session(self) -> None:
+        try:
+            if self._session and not self._session.closed:
+                await self._session.close()
+        except Exception:
+            pass
+        self._session = None
+
     async def close(self) -> None:
-        if self._session and not self._session.closed:
-            await self._session.close()
+        await self.reset_session()
 
     def _headers(self, auth_token: Optional[str] = None, with_auth: bool = True) -> Dict[str, str]:
         headers = {
@@ -199,10 +207,16 @@ class SixLotteryClient:
             "adId": "",
         })
 
-        session = await self._get_session()
-        url = f"{BASE_URL}/Login"
-        async with session.post(url, json=body, headers=self._headers(with_auth=False), timeout=12) as resp:
-            data = await resp.json(content_type=None)
+        try:
+            session = await self._get_session()
+            url = f"{BASE_URL}/Login"
+            req_timeout = aiohttp.ClientTimeout(total=10.0, connect=4.0)
+            async with session.post(url, json=body, headers=self._headers(with_auth=False), timeout=req_timeout) as resp:
+                data = await resp.json(content_type=None)
+        except Exception as exc:
+            await self.reset_session()
+            self.last_error = f"Login timeout/net error: {exc}"
+            return False, self.last_error
 
         token, refresh, expires_at = self._extract_token_bundle(data)
         if token:
@@ -224,11 +238,12 @@ class SixLotteryClient:
             body = self._signed_payload({})
             session = await self._get_session()
             url = f"{BASE_URL}/RefreshToken"
+            req_timeout = aiohttp.ClientTimeout(total=7.0, connect=3.0)
             async with session.post(
                 url,
                 json=body,
                 headers=self._headers(auth_token=self.refresh_token, with_auth=True),
-                timeout=10,
+                timeout=req_timeout,
             ) as resp:
                 if resp.status != 200:
                     return False
@@ -244,7 +259,7 @@ class SixLotteryClient:
                 self._notify_token_updated()
                 return True
         except Exception:
-            pass
+            await self.reset_session()
         return False
 
     async def ensure_authenticated(self, force: bool = False) -> bool:
@@ -258,7 +273,7 @@ class SixLotteryClient:
                 return True
 
         if self.username and self.password:
-            if force and (now - self._last_relogin_attempt < 20):
+            if force and (now - self._last_relogin_attempt < 15):
                 return bool(self.token)
             self._last_relogin_attempt = now
             ok, _ = await self.login(self.username, self.password)
@@ -280,19 +295,24 @@ class SixLotteryClient:
             return True
         return data.get("data") is None and code is not None
 
-    async def _post_authed(self, endpoint: str, extra: Dict[str, Any], timeout: int = 10) -> Tuple[int, Any]:
+    async def _post_authed(self, endpoint: str, extra: Dict[str, Any], timeout_sec: float = 6.0) -> Tuple[int, Any]:
         await self.ensure_authenticated(force=False)
-        session = await self._get_session()
         url = f"{BASE_URL}/{endpoint}"
+        req_timeout = aiohttp.ClientTimeout(total=timeout_sec, connect=3.0, sock_read=4.5)
 
         for attempt in range(2):
             body = self._signed_payload(extra)
-            async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=timeout) as resp:
-                status = resp.status
-                try:
-                    data = await resp.json(content_type=None)
-                except Exception:
-                    data = {"raw": await resp.text()}
+            try:
+                session = await self._get_session()
+                async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=req_timeout) as resp:
+                    status = resp.status
+                    try:
+                        data = await resp.json(content_type=None)
+                    except Exception:
+                        data = {"raw": await resp.text()}
+            except Exception as exc:
+                await self.reset_session()
+                return 0, {"msg": f"Timeout/Net: {exc}"}
 
             if attempt == 0 and self._looks_like_auth_failure(status, data):
                 if await self.ensure_authenticated(force=True):
@@ -305,7 +325,7 @@ class SixLotteryClient:
         if not self.token and not (self.username and self.password):
             return False, 0.0, "Not logged in."
 
-        _, data = await self._post_authed("GetBalance", {}, timeout=10)
+        _, data = await self._post_authed("GetBalance", {}, timeout_sec=7.0)
         amount = self._extract_balance(data)
         if amount is not None:
             return True, amount, "OK"
@@ -403,7 +423,7 @@ class SixLotteryClient:
         )
         last_msg = ""
         for ep in endpoints:
-            _, data = await self._post_authed(ep, {"typeId": type_id}, timeout=8)
+            _, data = await self._post_authed(ep, {"typeId": type_id}, timeout_sec=5.5)
             issue = self._extract_issue_from_data(data)
             if issue:
                 return True, issue, "OK"
@@ -429,7 +449,7 @@ class SixLotteryClient:
             status, data = await self._post_authed(
                 ep,
                 {"pageSize": page_size, "pageNo": 1, "typeId": type_id},
-                timeout=8,
+                timeout_sec=5.5,
             )
             last_status = status
             rows = self._extract_rows_from_data(data)
@@ -478,9 +498,9 @@ class SixLotteryClient:
 
         async with self._bet_lock:
             await self.ensure_authenticated(force=False)
-            session = await self._get_session()
             select_type = 13 if side.upper() == "B" else 14
             last_msg = ""
+            req_timeout = aiohttp.ClientTimeout(total=7.0, connect=3.0)
 
             for ep in endpoints:
                 url = f"{BASE_URL}/{ep}"
@@ -493,11 +513,17 @@ class SixLotteryClient:
                     "selectType": select_type,
                 })
 
-                async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=10) as resp:
-                    try:
-                        data = await resp.json(content_type=None)
-                    except Exception:
-                        data = {"raw": await resp.text()}
+                try:
+                    session = await self._get_session()
+                    async with session.post(url, json=body, headers=self._headers(with_auth=True), timeout=req_timeout) as resp:
+                        try:
+                            data = await resp.json(content_type=None)
+                        except Exception:
+                            data = {"raw": await resp.text()}
+                except Exception as exc:
+                    await self.reset_session()
+                    last_msg = f"Timeout/Net: {exc}"
+                    continue
 
                 code = data.get("code") if isinstance(data, dict) else None
                 msg = str((data.get("msg") or data.get("message") or data)) if isinstance(data, dict) else str(data)
