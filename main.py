@@ -7,25 +7,41 @@ from telegram import BotCommand, KeyboardButton, ReplyKeyboardMarkup, ReplyKeybo
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from api_client import SixLotteryClient
-from bankroll import BankrollState, MIN_BET_UNIT, VIRTUAL_START_BALANCE
+from bankroll import BankrollState, GATE_WINS_REQUIRED, MIN_BET_UNIT, VIRTUAL_START_BALANCE
 
 
-SIGNAL_BOT_TOKEN = os.getenv("SIGNAL_BOT_TOKEN", "9204252768:AAGVjbFfPMGM4bBhdSGrD8Kc-Aq2Ba1Vk5g")
+# --- TRX WinGo (1Min) Signal Config ---
+TRX_SIGNAL_BOT_TOKEN = os.getenv(
+    "SIGNAL_BOT_TOKEN",
+    "9204252768:AAGVjbFfPMGM4bBhdSGrD8Kc-Aq2Ba1Vk5g",
+)
+TRX_SIGNAL_CHANNEL_ID = int(os.getenv("SIGNAL_CHANNEL_ID", "-1005916088541"))
+TRX_TYPE_ID = int(os.getenv("GAME_TYPE_ID", "13"))
+
+# --- WinGo 30s Signal Config (New Channel + New Bot) ---
+WINGO_SIGNAL_BOT_TOKEN = os.getenv(
+    "WINGO_SIGNAL_BOT_TOKEN",
+    "9233100136:AAHnGosz2h-liWeWUW1GI2F79KrsWMIfYX8",
+).strip()
+WINGO_SIGNAL_CHANNEL_ID = int(os.getenv("WINGO_SIGNAL_CHANNEL_ID", "-1005762378043"))
+WINGO_TYPE_ID = int(os.getenv("WINGO_TYPE_ID", "30"))
+
+# --- Auto-Bet Bot Config ---
 AUTOBET_BOT_TOKEN = (
     os.getenv("AUTO_BET_BOT_TOKEN")
     or os.getenv("AUTOBET_BOT_TOKEN")
     or "9000137926:AAFQi-c7aUyGn_ljfoctYtYw-7FKMwUkmcw"
 )
-SIGNAL_CHANNEL_ID = int(os.getenv("SIGNAL_CHANNEL_ID", "-1005916088541"))
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "6492719468"))
-TYPE_ID = int(os.getenv("GAME_TYPE_ID", "13"))
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "1.5"))
+WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", "1.5"))
 PORT = int(os.getenv("PORT", "10000"))
 
 SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
 SIGNAL_PASSWORD = os.getenv("SIGNAL_PASSWORD", "").strip()
 
 AUTO_REBALANCE_PCT = 10.0  # Fallback percentage if base_b1 cannot step yet
+RANGE_PRESETS = ("1-3", "2-4", "3-5", "4-6", "5-7")
 
 # Pure-ASCII Unicode escapes so mobile copy-paste never strips emojis/symbols
 WIN_ICON = "\u2705"
@@ -47,6 +63,7 @@ BOT_ICON = "\U0001f916"
 ANTENNA_ICON = "\U0001f4e1"
 PIN_ICON = "\U0001f4cd"
 BRICK_ICON = "\U0001f9f1"
+GAME_ICON = "\U0001f3ae"
 BULLET = "\u2022"
 DASH = "\u2014"
 ENDASH = "\u2013"
@@ -318,14 +335,6 @@ class ZeroSkipEnsemble:
             if len(self.recent_outcomes) > 50:
                 self.recent_outcomes.pop(0)
 
-    def get_winrate_summary(self) -> str:
-        if not self.recent_outcomes:
-            return "N/A"
-        wins = sum(1 for x in self.recent_outcomes if x)
-        total = len(self.recent_outcomes)
-        pct = (wins / total) * 100.0
-        return f"{pct:.1f}% ({wins}/{total})"
-
     def get_winrate_compact(self) -> str:
         if not self.recent_outcomes:
             return "N/A"
@@ -335,19 +344,33 @@ class ZeroSkipEnsemble:
         return f"{pct}%"
 
 
+class GameStreamState:
+    def __init__(self, game_key: str, label: str, type_id: int, channel_id: int) -> None:
+        self.game_key = game_key
+        self.label = label
+        self.type_id = type_id
+        self.channel_id = channel_id
+        self.strategy = ZeroSkipEnsemble(max_history=200)
+        self.current_side: str = "B"
+        self.current_step: int = 1
+        self.last_processed_issue: Optional[str] = None
+        self.latest_signal: Optional[Dict[str, object]] = None
+        self.signal_status: str = "Starting..."
+
+
 class SharedEngine:
     def __init__(self) -> None:
         self.client = SixLotteryClient()
         self.signal_client = SixLotteryClient()
         self.bankroll = BankrollState()
         self.bankroll.recalculate_blocks(force_reset_to_block1=True)
-        self.strategy = ZeroSkipEnsemble(max_history=200)
 
-        self.current_side: str = "B"
-        self.current_step: int = 1
-        self.last_processed_issue: Optional[str] = None
-        self.latest_signal: Optional[Dict[str, object]] = None
-        self.signal_status: str = "Starting..."
+        self.streams: Dict[str, GameStreamState] = {
+            "TRX": GameStreamState("TRX", "TRX 1M", TRX_TYPE_ID, TRX_SIGNAL_CHANNEL_ID),
+            "WINGO": GameStreamState("WINGO", "WINGO 30S", WINGO_TYPE_ID, WINGO_SIGNAL_CHANNEL_ID),
+        }
+        self.active_game: str = "TRX"
+        self.in_range_menu: bool = False
 
         self.autobet_running: bool = False
         self.bet_chat_id: int = ADMIN_USER_ID
@@ -357,16 +380,17 @@ class SharedEngine:
         self.active_bet_record: Optional[Dict[str, object]] = None
         self.last_status_note: str = "Ready in VIRTUAL mode."
 
-        # Profit Target (None = OFF, "fixed" or "percent")
         self.profit_target_type: Optional[str] = None
         self.profit_target_value: float = 0.0
         self.session_start_balance: float = self.bankroll.current_balance
-
-        # Base balance reference for rebalance tracking
         self.rebalance_base_balance: float = self.bankroll.current_balance
 
         self.client.on_token_updated = self._sync_from_bet_client
         self.signal_client.on_token_updated = self._sync_from_signal_client
+
+    @property
+    def active_stream(self) -> GameStreamState:
+        return self.streams[self.active_game]
 
     def _sync_from_bet_client(self, src: SixLotteryClient) -> None:
         if src.username and self.signal_client.username == src.username:
@@ -394,15 +418,10 @@ class SharedEngine:
         return sum(sum(s) for s in blocks)
 
     def check_and_apply_auto_rebalance(self) -> Optional[str]:
-        """
-        Auto-rebalance as soon as current balance reaches the exact threshold
-        required to step up base_b1 (e.g., 100 -> 200 requires 10,100), or
-        falls back to +10% once at the current base_b1 tier.
-        """
         cur = self.bankroll.current_balance
         if cur <= 0:
             return None
-        if self.bankroll.block_step_idx != 0 or self.bankroll.waiting_two_wins_for_next_block:
+        if self.bankroll.block_step_idx != 0 or self.bankroll.waiting_gate_for_next_block:
             return None
 
         cur_b1 = self._current_base_b1()
@@ -471,10 +490,13 @@ async def notify_bet_admin(autobet_app: Application, text: str, refresh_menu: bo
 
 def format_full_info() -> str:
     b = engine.bankroll
+    s = engine.active_stream
     blk_idx = b.active_block_idx
 
     run_short = "RUN" if engine.autobet_running else "STOP"
-    sig_short = "ON" if "ON" in engine.signal_status else "OFF"
+    sig_short = "ON" if "ON" in s.signal_status else "OFF"
+    other_key = "WINGO" if engine.active_game == "TRX" else "TRX"
+    other_sig = "ON" if "ON" in engine.streams[other_key].signal_status else "OFF"
 
     target_amt = engine.get_profit_target_amount()
     if target_amt is not None:
@@ -485,8 +507,8 @@ def format_full_info() -> str:
     else:
         tgt_str = "OFF"
 
-    wr_str = engine.strategy.get_winrate_compact()
-    top_eng = engine.strategy.last_top_engine
+    wr_str = s.strategy.get_winrate_compact()
+    top_eng = s.strategy.last_top_engine
 
     block_lines: List[str] = []
     for idx, steps in enumerate(b.block_steps):
@@ -498,27 +520,53 @@ def format_full_info() -> str:
 
     return (
         f"{CHART_ICON} INFO\n"
-        f"{BOT_ICON} {b.mode} ({run_short}) | {ANTENNA_ICON} Signal: {sig_short} | {TREND_ICON} WR: {wr_str} ({top_eng})\n"
-        f"{MONEY_ICON} Bal: {b.current_balance:,.2f} | {CASH_ICON} P/L: {b.session_net_pnl:+,.2f} | {BET_ICON} Tgt: {tgt_str}\n"
-        f"{PIN_ICON} Rng: L{b.entry_start}{ENDASH}L{b.entry_end}\n\n"
+        f"{GAME_ICON} Game: {s.label} | {BOT_ICON} {b.mode} ({run_short}) | {ANTENNA_ICON} Sig: {sig_short} ({other_key}:{other_sig})\n"
+        f"{TREND_ICON} WR: {wr_str} ({top_eng}) | {PIN_ICON} Rng: L{b.entry_start}{ENDASH}L{b.entry_end}\n"
+        f"{MONEY_ICON} Bal: {b.current_balance:,.2f} | {CASH_ICON} P/L: {b.session_net_pnl:+,.2f} | {BET_ICON} Tgt: {tgt_str}\n\n"
         f"{blocks_block}"
     )
 
 
+def build_range_keyboard() -> ReplyKeyboardMarkup:
+    cur_label = f"{engine.bankroll.entry_start}-{engine.bankroll.entry_end}"
+    btn_1_3 = KeyboardButton("1-3 [Active]" if cur_label == "1-3" else "1-3")
+    btn_2_4 = KeyboardButton("2-4 [Active]" if cur_label == "2-4" else "2-4")
+    btn_3_5 = KeyboardButton("3-5 [Active]" if cur_label == "3-5" else "3-5")
+    btn_4_6 = KeyboardButton("4-6 [Active]" if cur_label == "4-6" else "4-6")
+    btn_5_7 = KeyboardButton("5-7 [Active]" if cur_label == "5-7" else "5-7")
+
+    keyboard = [
+        [btn_1_3, btn_2_4, btn_3_5],
+        [btn_4_6, btn_5_7, KeyboardButton("Custom Range")],
+        [KeyboardButton("Back")],
+    ]
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True,
+        is_persistent=False,
+    )
+
+
 def build_reply_keyboard() -> ReplyKeyboardMarkup:
+    if engine.in_range_menu:
+        return build_range_keyboard()
+
     b = engine.bankroll
     auth_label = "Logout" if engine.logged_in_user else "Login"
     run_label = "Stop" if engine.autobet_running else "Start"
     mode_label = "REAL" if b.mode == "VIRTUAL" else "VIRTUAL"
-    range_label = f"Range {b.entry_start}-{b.entry_end}"
+    trx_label = "TRX [Active]" if engine.active_game == "TRX" else "TRX"
+    wingo_label = "WINGO [Active]" if engine.active_game == "WINGO" else "WINGO"
+    range_label = f"Range ({b.entry_start}-{b.entry_end})"
     target_label = engine.format_target_label()
 
     keyboard = [
+        [KeyboardButton(trx_label), KeyboardButton(wingo_label)],
         [KeyboardButton(auth_label), KeyboardButton("Balance")],
         [KeyboardButton(run_label), KeyboardButton(mode_label)],
-        [KeyboardButton(range_label), KeyboardButton("Custom Range")],
-        [KeyboardButton(target_label), KeyboardButton("Rebalance")],
-        [KeyboardButton("Reset"), KeyboardButton("Info")],
+        [KeyboardButton(range_label), KeyboardButton(target_label)],
+        [KeyboardButton("Rebalance"), KeyboardButton("Reset")],
+        [KeyboardButton("Info")],
     ]
     return ReplyKeyboardMarkup(
         keyboard,
@@ -541,17 +589,29 @@ async def send_short_reply(update: Update, msg: str, with_menu: bool = True) -> 
 async def cmd_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if ADMIN_USER_ID and update.effective_user and update.effective_user.id != ADMIN_USER_ID:
         return
-    await send_short_reply(update, "Menu ready.", with_menu=True)
+    engine.in_range_menu = False
+    await send_short_reply(update, f"Menu ready ({engine.active_stream.label}).", with_menu=True)
 
 
 async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if ADMIN_USER_ID and update.effective_user and update.effective_user.id != ADMIN_USER_ID:
         return
+    engine.in_range_menu = False
     if update.message:
         await update.message.reply_text(
             "Menu hidden.",
             reply_markup=ReplyKeyboardRemove(),
         )
+
+
+def _parse_range_text(raw: str) -> Optional[Tuple[int, int]]:
+    cleaned = raw.replace("[Active]", "").replace("\u2013", "-").replace(" ", "").strip()
+    parts = cleaned.split("-")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        s_lvl, e_lvl = int(parts[0]), int(parts[1])
+        if 1 <= s_lvl <= e_lvl <= 20:
+            return s_lvl, e_lvl
+    return None
 
 
 async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -601,17 +661,16 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     if pending == "CUSTOM_RANGE":
         engine.pending_input = None
-        cleaned = text.replace("\u2013", "-").replace(" ", "")
-        parts = cleaned.split("-")
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            s_lvl, e_lvl = int(parts[0]), int(parts[1])
-            if 1 <= s_lvl <= e_lvl <= 20:
-                b.entry_start = s_lvl
-                b.entry_end = e_lvl
-                b.recalculate_blocks(force_reset_to_block1=False)
-                engine.last_status_note = f"Range: Level {s_lvl}-{e_lvl}"
-                await send_short_reply(update, f"Entry range set to Level {s_lvl}-{e_lvl}.", with_menu=True)
-                return
+        parsed = _parse_range_text(text)
+        if parsed is not None:
+            s_lvl, e_lvl = parsed
+            b.entry_start = s_lvl
+            b.entry_end = e_lvl
+            b.recalculate_blocks(force_reset_to_block1=False)
+            engine.in_range_menu = False
+            engine.last_status_note = f"Range: Level {s_lvl}-{e_lvl}"
+            await send_short_reply(update, f"Entry range set to Level {s_lvl}-{e_lvl}.", with_menu=True)
+            return
         await send_short_reply(update, "Invalid format. Example: 3-5", with_menu=True)
         return
 
@@ -665,6 +724,71 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
+    # Range sub-menu handling
+    if engine.in_range_menu:
+        if text == "Back":
+            engine.in_range_menu = False
+            await send_short_reply(update, "Back to main menu.", with_menu=True)
+            return
+
+        if text == "Custom Range":
+            engine.in_range_menu = False
+            engine.pending_input = "CUSTOM_RANGE"
+            await update.message.reply_text(
+                "Enter Level Range (Example: 3-5):",
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
+
+        parsed_preset = _parse_range_text(text)
+        if parsed_preset is not None:
+            s_lvl, e_lvl = parsed_preset
+            b.entry_start = s_lvl
+            b.entry_end = e_lvl
+            b.recalculate_blocks(force_reset_to_block1=False)
+            engine.in_range_menu = False
+            engine.last_status_note = f"Range: Level {s_lvl}-{e_lvl}"
+            await send_short_reply(update, f"Range set to Level {s_lvl}-{e_lvl}.", with_menu=True)
+            return
+
+    if text.startswith("Range"):
+        engine.in_range_menu = True
+        await send_short_reply(update, "Select Range:", with_menu=True)
+        return
+
+    if text == "Custom Range":
+        engine.in_range_menu = False
+        engine.pending_input = "CUSTOM_RANGE"
+        await update.message.reply_text(
+            "Enter Level Range (Example: 3-5):",
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return
+
+    if text.startswith("TRX"):
+        engine.active_game = "TRX"
+        engine.active_bet_record = None
+        stream = engine.active_stream
+        engine.last_status_note = f"Active game: {stream.label}"
+        await send_short_reply(
+            update,
+            f"Switched to {stream.label} ({stream.signal_status}).",
+            with_menu=True,
+        )
+        return
+
+    if text.startswith("WINGO"):
+        engine.active_game = "WINGO"
+        engine.active_bet_record = None
+        stream = engine.active_stream
+        engine.last_status_note = f"Active game: {stream.label}"
+        await send_short_reply(
+            update,
+            f"Switched to {stream.label} ({stream.signal_status}).",
+            with_menu=True,
+        )
+        return
+
     if text in ("Login", "Logout"):
         if engine.logged_in_user:
             engine.logged_in_user = None
@@ -672,7 +796,7 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             engine.autobet_running = False
             engine.active_bet_record = None
             engine.last_status_note = "Logged out."
-            await send_short_reply(update, "Logged out. (Signal Bot 24/7 stays ON)", with_menu=True)
+            await send_short_reply(update, "Logged out. (Signal Bots 24/7 stay ON)", with_menu=True)
         else:
             engine.pending_input = "LOGIN_USER"
             await update.message.reply_text(
@@ -709,17 +833,17 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             engine.reset_rebalance_base()
             b.recalculate_blocks(force_reset_to_block1=True)
             engine.autobet_running = True
-            engine.last_status_note = "Auto-Bet STARTED."
+            engine.last_status_note = f"Auto-Bet STARTED ({engine.active_stream.label})."
             await send_short_reply(
                 update,
-                f"Auto-Bet STARTED ({b.mode}) | {engine.format_target_label()}.",
+                f"Auto-Bet STARTED [{engine.active_stream.label} | {b.mode}] | {engine.format_target_label()}.",
                 with_menu=True,
             )
         else:
             engine.autobet_running = False
             engine.active_bet_record = None
             engine.last_status_note = "Auto-Bet STOPPED."
-            await send_short_reply(update, "Auto-Bet STOPPED. (Signal Bot 24/7 stays ON)", with_menu=True)
+            await send_short_reply(update, "Auto-Bet STOPPED. (Signal Bots 24/7 stay ON)", with_menu=True)
         return
 
     if text in ("REAL", "VIRTUAL"):
@@ -745,24 +869,6 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             engine.reset_rebalance_base()
             engine.last_status_note = "Mode: VIRTUAL"
             await send_short_reply(update, "Switched to VIRTUAL mode (10,000,000).", with_menu=True)
-        return
-
-    if text.startswith("Range "):
-        presets = [(3, 5), (4, 6), (3, 6)]
-        cur = (b.entry_start, b.entry_end)
-        nxt = presets[(presets.index(cur) + 1) % len(presets)] if cur in presets else (3, 5)
-        b.entry_start, b.entry_end = nxt
-        b.recalculate_blocks(force_reset_to_block1=False)
-        engine.last_status_note = f"Range: Level {b.entry_start}-{b.entry_end}"
-        await send_short_reply(update, f"Range changed to Level {b.entry_start}-{b.entry_end}.", with_menu=True)
-        return
-
-    if text == "Custom Range":
-        engine.pending_input = "CUSTOM_RANGE"
-        await update.message.reply_text(
-            "Enter Level Range (Example: 3-5):",
-            reply_markup=ReplyKeyboardRemove(),
-        )
         return
 
     if text.startswith("Target:"):
@@ -800,9 +906,9 @@ async def on_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await send_short_reply(update, "Menu ready.", with_menu=True)
 
 
-async def resolve_target_issue(completed_issue: str) -> str:
+async def resolve_target_issue(completed_issue: str, type_id: int, game_mode: str) -> str:
     try:
-        ok, active_issue, _ = await engine.signal_client.get_game_issue(type_id=TYPE_ID)
+        ok, active_issue, _ = await engine.signal_client.get_game_issue(type_id=type_id, game_mode=game_mode)
         if ok and active_issue and str(active_issue) != str(completed_issue):
             return str(active_issue)
     except Exception:
@@ -815,41 +921,45 @@ async def resolve_target_issue(completed_issue: str) -> str:
 
 
 async def process_new_result(
+    stream: GameStreamState,
     history: List[Dict[str, object]],
     prev_processed_issue: Optional[str],
-    signal_app: Application,
+    signal_bot_app: Application,
     autobet_app: Application,
 ) -> None:
     latest = history[0]
     completed_issue = str(latest["issue"])
     history_map = {str(item["issue"]): str(item["bs"]) for item in history}
+    is_active_bet_game = (engine.active_game == stream.game_key)
 
     # 1. Verify previous signal against its EXACT period result & update ensemble weights
-    if engine.latest_signal is not None:
-        prev_issue = str(engine.latest_signal["issue"])
-        prev_side = str(engine.latest_signal["side"])
-        prev_step = int(engine.latest_signal["step"])
-        prev_p3 = str(engine.latest_signal["p3"])
+    if stream.latest_signal is not None:
+        prev_issue = str(stream.latest_signal["issue"])
+        prev_side = str(stream.latest_signal["side"])
+        prev_step = int(stream.latest_signal["step"])
+        prev_p3 = str(stream.latest_signal["p3"])
         matched_bs = history_map.get(prev_issue)
 
         if matched_bs is not None:
-            engine.strategy.update_weights(matched_bs, track_live_stats=True)
+            stream.strategy.update_weights(matched_bs, track_live_stats=True)
 
             if matched_bs == prev_side:
-                await signal_app.bot.send_message(
-                    chat_id=SIGNAL_CHANNEL_ID,
-                    text=f"{WIN_ICON} WIN {DASH} {prev_p3} ({prev_side}{prev_step}) {PARTY_ICON}",
-                )
-                gate_msg = engine.bankroll.record_signal_win_event()
-                if gate_msg and engine.autobet_running:
-                    engine.last_status_note = gate_msg
-                engine.current_step = 1
+                if stream.channel_id:
+                    await signal_bot_app.bot.send_message(
+                        chat_id=stream.channel_id,
+                        text=f"{WIN_ICON} WIN {DASH} {prev_p3} ({prev_side}{prev_step}) {PARTY_ICON}",
+                    )
+                if is_active_bet_game:
+                    gate_msg = engine.bankroll.record_signal_win_event()
+                    if gate_msg and engine.autobet_running:
+                        engine.last_status_note = gate_msg
+                stream.current_step = 1
             else:
-                engine.current_step += 1
+                stream.current_step += 1
 
     # 2. Push newly completed digits (oldest -> newest) into the Synthetic Price Curve
-    if not engine.strategy.is_warmed_up:
-        engine.strategy.warmup(list(reversed(history)))
+    if not stream.strategy.is_warmed_up:
+        stream.strategy.warmup(list(reversed(history)))
     else:
         new_items: List[Dict[str, object]] = []
         for item in history:
@@ -857,10 +967,10 @@ async def process_new_result(
                 break
             new_items.append(item)
         for item in reversed(new_items):
-            engine.strategy.push_digit(int(item["number"]))
+            stream.strategy.push_digit(int(item["number"]))
 
-    # 3. Verify active bet against its EXACT period result & send Style 2 outcome alert
-    if engine.autobet_running and engine.active_bet_record:
+    # 3. Verify active bet against its EXACT period result & send outcome alert
+    if is_active_bet_game and engine.autobet_running and engine.active_bet_record:
         bet_issue = str(engine.active_bet_record["issue"])
         bet_result_bs = history_map.get(bet_issue)
         if bet_result_bs is not None:
@@ -872,14 +982,14 @@ async def process_new_result(
             prev_pnl = engine.bankroll.session_net_pnl
             outcome_note = engine.bankroll.record_bet_outcome(won=won, bet_amount=bet_amt)
             bet_pnl = engine.bankroll.session_net_pnl - prev_pnl
-            engine.last_status_note = f"[{bet_p3}] {outcome_note}"
+            engine.last_status_note = f"[{stream.label} {bet_p3}] {outcome_note}"
             engine.active_bet_record = None
 
             res_icon = WIN_ICON if won else LOSS_ICON
             res_word = "WIN" if won else "LOSS"
             await notify_bet_admin(
                 autobet_app,
-                f"{res_icon} {res_word} [{engine.bankroll.mode}] {BULLET} {bet_p3} (Result: {bet_result_bs}) | {bet_pnl:+,.2f}\n"
+                f"{res_icon} {res_word} [{stream.label} | {engine.bankroll.mode}] {BULLET} {bet_p3} (Result: {bet_result_bs}) | {bet_pnl:+,.2f}\n"
                 f"{BAG_ICON} Bal: {engine.bankroll.current_balance:,.2f} | Net P/L: {engine.bankroll.session_net_pnl:+,.2f}",
             )
 
@@ -909,125 +1019,132 @@ async def process_new_result(
                 )
 
     # 4. Predict next side with Zero-Skip 6-Engine Ensemble (Dynamic Side + Step)
-    next_side, confidence, top_engine = engine.strategy.predict()
-    engine.current_side = next_side
+    next_side, confidence, top_engine = stream.strategy.predict()
+    stream.current_side = next_side
 
-    target_issue = await resolve_target_issue(completed_issue)
+    target_issue = await resolve_target_issue(completed_issue, type_id=stream.type_id, game_mode=stream.game_key)
     target_p3 = last_three_digits(target_issue)
-    code = f"{engine.current_side}{engine.current_step}"
-    engine.latest_signal = {
+    code = f"{stream.current_side}{stream.current_step}"
+    stream.latest_signal = {
         "issue": target_issue,
         "p3": target_p3,
-        "side": engine.current_side,
-        "step": engine.current_step,
+        "side": stream.current_side,
+        "step": stream.current_step,
         "code": code,
         "confidence": confidence,
         "top_engine": top_engine,
     }
 
     fire_badge = f" {FIRE_ICON}" if confidence >= 75 else ""
-    await signal_app.bot.send_message(
-        chat_id=SIGNAL_CHANNEL_ID,
-        text=f"{target_p3} {DASH} {code}{fire_badge}",
-    )
+    if stream.channel_id:
+        await signal_bot_app.bot.send_message(
+            chat_id=stream.channel_id,
+            text=f"{target_p3} {DASH} {code}{fire_badge}",
+        )
 
-    # 5. Place Auto-Bet (if RUNNING) + Style 2 Bet Alert or Level 1-2 / Gate Skip Alert
-    if engine.autobet_running:
-        amt, reason = engine.bankroll.get_bet_amount_for_signal_level(engine.current_step)
+    # 5. Place Auto-Bet (if RUNNING and this game is active)
+    if is_active_bet_game and engine.autobet_running:
+        amt, reason = engine.bankroll.get_bet_amount_for_signal_level(stream.current_step)
         if amt is not None:
-            side_word = "BIG" if engine.current_side == "B" else "SMALL"
+            side_word = "BIG" if stream.current_side == "B" else "SMALL"
             blk_num = engine.bankroll.active_block_idx + 1
 
             if engine.bankroll.mode == "REAL":
                 ok, resp_msg = await engine.client.place_bet(
                     issue_number=target_issue,
-                    side=engine.current_side,
+                    side=stream.current_side,
                     amount=amt,
-                    type_id=TYPE_ID,
+                    type_id=stream.type_id,
+                    game_mode=stream.game_key,
                 )
                 if ok:
                     engine.active_bet_record = {
                         "issue": target_issue,
-                        "side": engine.current_side,
+                        "side": stream.current_side,
                         "amount": amt,
-                        "step": engine.current_step,
+                        "step": stream.current_step,
+                        "game": stream.game_key,
                     }
-                    engine.last_status_note = f"REAL Bet {engine.current_side} {amt:,} on {target_p3} (L{engine.current_step})"
+                    engine.last_status_note = f"REAL Bet {stream.current_side} {amt:,} on {stream.label} {target_p3} (L{stream.current_step})"
                     await notify_bet_admin(
                         autobet_app,
-                        f"{BET_ICON} BET [REAL] {BULLET} {target_p3} {DASH} {side_word} (L{engine.current_step})\n"
+                        f"{BET_ICON} BET [{stream.label} | REAL] {BULLET} {target_p3} {DASH} {side_word} (L{stream.current_step})\n"
                         f"{MONEY_ICON} Amount: {amt:,} | Block {blk_num}",
                     )
                 else:
                     engine.last_status_note = f"Bet API error: {resp_msg}"
                     await notify_bet_admin(
                         autobet_app,
-                        f"{WARN_ICON} BET FAILED [REAL] {BULLET} {target_p3} (L{engine.current_step}) | Error: {resp_msg}",
+                        f"{WARN_ICON} BET FAILED [{stream.label} | REAL] {BULLET} {target_p3} (L{stream.current_step}) | Error: {resp_msg}",
                     )
             else:
                 engine.active_bet_record = {
                     "issue": target_issue,
-                    "side": engine.current_side,
+                    "side": stream.current_side,
                     "amount": amt,
-                    "step": engine.current_step,
+                    "step": stream.current_step,
+                    "game": stream.game_key,
                 }
-                engine.last_status_note = f"VIRTUAL Bet {engine.current_side} {amt:,} on {target_p3} (L{engine.current_step})"
+                engine.last_status_note = f"VIRTUAL Bet {stream.current_side} {amt:,} on {stream.label} {target_p3} (L{stream.current_step})"
                 await notify_bet_admin(
                     autobet_app,
-                    f"{BET_ICON} BET [VIRTUAL] {BULLET} {target_p3} {DASH} {side_word} (L{engine.current_step})\n"
+                    f"{BET_ICON} BET [{stream.label} | VIRTUAL] {BULLET} {target_p3} {DASH} {side_word} (L{stream.current_step})\n"
                     f"{MONEY_ICON} Amount: {amt:,} | Block {blk_num}",
                 )
         else:
-            engine.last_status_note = f"{target_p3} L{engine.current_step}: {reason}"
-            if engine.bankroll.waiting_two_wins_for_next_block:
+            engine.last_status_note = f"{stream.label} {target_p3} L{stream.current_step}: {reason}"
+            if engine.bankroll.waiting_gate_for_next_block:
                 await notify_bet_admin(
                     autobet_app,
-                    f"{PAUSE_ICON} [{engine.bankroll.mode}] {BULLET} {target_p3} {DASH} Gate Waiting ({engine.bankroll.signal_wins_collected}/2 Wins)",
+                    f"{PAUSE_ICON} [{stream.label} | {engine.bankroll.mode}] {BULLET} {target_p3} {DASH} Gate Waiting ({engine.bankroll.signal_wins_collected}/{GATE_WINS_REQUIRED} Wins)",
                 )
             else:
                 await notify_bet_admin(
                     autobet_app,
-                    f"{WAIT_ICON} [{engine.bankroll.mode}] {BULLET} {target_p3} {DASH} L{engine.current_step} ({engine.current_side}) | Skip ({reason})",
+                    f"{WAIT_ICON} [{stream.label} | {engine.bankroll.mode}] {BULLET} {target_p3} {DASH} L{stream.current_step} ({stream.current_side}) | Skip ({reason})",
                 )
 
 
-async def poll_loop(signal_app: Application, autobet_app: Application) -> None:
-    if SIGNAL_USERNAME and SIGNAL_PASSWORD:
-        engine.signal_client.set_credentials(SIGNAL_USERNAME, SIGNAL_PASSWORD)
-        ok, msg = await engine.signal_client.login(SIGNAL_USERNAME, SIGNAL_PASSWORD)
-        engine.signal_status = "24/7 ON (Auto-Auth)" if ok else f"Auth Error: {msg}"
-        print(f"[SIGNAL] Initial login: {engine.signal_status}", flush=True)
-    else:
-        engine.signal_status = "Missing SIGNAL_USERNAME / SIGNAL_PASSWORD in Render Env"
-        print(f"[SIGNAL] {engine.signal_status}", flush=True)
-
+async def poll_game_loop(
+    game_key: str,
+    interval: float,
+    signal_bot_app: Application,
+    autobet_app: Application,
+) -> None:
+    stream = engine.streams[game_key]
     while True:
         try:
             if not engine.signal_client.token and SIGNAL_USERNAME and SIGNAL_PASSWORD:
                 ok = await engine.signal_client.ensure_authenticated(force=True)
-                engine.signal_status = "24/7 ON (Auto-Auth)" if ok else f"Auth Error: {engine.signal_client.last_error}"
+                if not ok:
+                    stream.signal_status = f"Auth Error: {engine.signal_client.last_error}"
 
-            fetch_size = 50 if not engine.strategy.is_warmed_up else 10
-            history = await engine.signal_client.get_history_list(type_id=TYPE_ID, page_size=fetch_size)
+            fetch_size = 50 if not stream.strategy.is_warmed_up else 10
+            history = await engine.signal_client.get_history_list(
+                type_id=stream.type_id,
+                page_size=fetch_size,
+                game_mode=stream.game_key,
+            )
             if history:
-                engine.signal_status = "24/7 ON"
+                stream.signal_status = "24/7 ON"
                 completed_issue = str(history[0]["issue"])
-                if completed_issue and completed_issue != engine.last_processed_issue:
-                    prev_issue = engine.last_processed_issue
-                    engine.last_processed_issue = completed_issue
+                if completed_issue and completed_issue != stream.last_processed_issue:
+                    prev_issue = stream.last_processed_issue
+                    stream.last_processed_issue = completed_issue
                     await process_new_result(
+                        stream=stream,
                         history=history,
                         prev_processed_issue=prev_issue,
-                        signal_app=signal_app,
+                        signal_bot_app=signal_bot_app,
                         autobet_app=autobet_app,
                     )
             elif engine.signal_client.last_error:
-                engine.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
+                stream.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
         except Exception as exc:
-            engine.signal_status = f"Poll Error: {exc}"
-            print(f"[SIGNAL] Poll exception: {exc}", flush=True)
+            stream.signal_status = f"Poll Error: {exc}"
+            print(f"[{stream.label}] Poll exception: {exc}", flush=True)
 
-        await asyncio.sleep(POLL_INTERVAL)
+        await asyncio.sleep(interval)
 
 
 async def health_handler(request: web.Request) -> web.Response:
@@ -1045,10 +1162,25 @@ async def start_web_server() -> web.AppRunner:
     return runner
 
 
-async def run_both_bots() -> None:
+async def run_all_bots() -> None:
     web_runner = await start_web_server()
 
-    signal_app = Application.builder().token(SIGNAL_BOT_TOKEN).build()
+    if SIGNAL_USERNAME and SIGNAL_PASSWORD:
+        engine.signal_client.set_credentials(SIGNAL_USERNAME, SIGNAL_PASSWORD)
+        ok, msg = await engine.signal_client.login(SIGNAL_USERNAME, SIGNAL_PASSWORD)
+        init_status = "24/7 ON (Auto-Auth)" if ok else f"Auth Error: {msg}"
+    else:
+        init_status = "Missing SIGNAL_USERNAME / SIGNAL_PASSWORD in Render Env"
+
+    for st in engine.streams.values():
+        st.signal_status = init_status
+
+    trx_signal_app = Application.builder().token(TRX_SIGNAL_BOT_TOKEN).build()
+    wingo_signal_app = (
+        Application.builder().token(WINGO_SIGNAL_BOT_TOKEN).build()
+        if WINGO_SIGNAL_BOT_TOKEN
+        else None
+    )
     autobet_app = Application.builder().token(AUTOBET_BOT_TOKEN).build()
 
     autobet_app.add_handler(CommandHandler("start", cmd_menu))
@@ -1056,7 +1188,11 @@ async def run_both_bots() -> None:
     autobet_app.add_handler(CommandHandler("close", cmd_close))
     autobet_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_input))
 
-    await signal_app.initialize()
+    await trx_signal_app.initialize()
+    if wingo_signal_app:
+        await wingo_signal_app.initialize()
+    else:
+        engine.streams["WINGO"].signal_status = "Set WINGO_SIGNAL_BOT_TOKEN in Env"
     await autobet_app.initialize()
 
     await autobet_app.bot.set_my_commands([
@@ -1065,29 +1201,46 @@ async def run_both_bots() -> None:
         BotCommand("close", "Hide menu keyboard"),
     ])
 
-    await signal_app.start()
+    await trx_signal_app.start()
+    if wingo_signal_app:
+        await wingo_signal_app.start()
     await autobet_app.start()
 
-    await signal_app.updater.start_polling(drop_pending_updates=True)
+    await trx_signal_app.updater.start_polling(drop_pending_updates=True)
+    if wingo_signal_app:
+        await wingo_signal_app.updater.start_polling(drop_pending_updates=True)
     await autobet_app.updater.start_polling(drop_pending_updates=True)
 
-    poll_task = asyncio.create_task(poll_loop(signal_app, autobet_app))
+    tasks = [
+        asyncio.create_task(poll_game_loop("TRX", POLL_INTERVAL, trx_signal_app, autobet_app)),
+    ]
+    if wingo_signal_app:
+        tasks.append(
+            asyncio.create_task(poll_game_loop("WINGO", WINGO_POLL_INTERVAL, wingo_signal_app, autobet_app))
+        )
 
     try:
         while True:
             await asyncio.sleep(3600)
     finally:
-        poll_task.cancel()
+        for t in tasks:
+            t.cancel()
         await autobet_app.updater.stop()
-        await signal_app.updater.stop()
+        if wingo_signal_app:
+            await wingo_signal_app.updater.stop()
+        await trx_signal_app.updater.stop()
         await autobet_app.stop()
-        await signal_app.stop()
+        if wingo_signal_app:
+            await wingo_signal_app.stop()
+        await trx_signal_app.stop()
         await autobet_app.shutdown()
-        await signal_app.shutdown()
+        if wingo_signal_app:
+            await wingo_signal_app.shutdown()
+        await trx_signal_app.shutdown()
         await engine.client.close()
         await engine.signal_client.close()
         await web_runner.cleanup()
 
 
 if __name__ == "__main__":
-    asyncio.run(run_both_bots())
+    asyncio.run(run_all_bots())
