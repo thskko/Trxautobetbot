@@ -15,10 +15,6 @@ def _md5_lower(text: str) -> str:
 
 
 def _sign_payload(payload: Dict[str, Any], secret_key: str = "") -> str:
-    """
-    Build deterministic signature over sorted non-empty fields.
-    Supports standard API signing conventions cleanly.
-    """
     filtered = {
         k: v
         for k, v in payload.items()
@@ -31,10 +27,10 @@ def _sign_payload(payload: Dict[str, Any], secret_key: str = "") -> str:
     return _md5_lower(base_str)
 
 
-class LotteryApiClient:
+class SixLotteryClient:
     """
     Resilient async API client for lottery history polling, balance lookup,
-    and real-money bet placement with rate-limit / timeout / maintenance guards.
+    and real-money bet placement with rate-limit / timeout / debug guards.
     """
 
     DEFAULT_BASE_URL = os.getenv("LOTTERY_API_BASE_URL", "https://6lotteryapi.com").rstrip("/")
@@ -53,12 +49,10 @@ class LotteryApiClient:
         self._session: Optional[aiohttp.ClientSession] = None
         self._session_lock = asyncio.Lock()
 
-        # Per-stream / global rate-limit & backoff state
         self._global_cooldown_until: float = 0.0
         self._endpoint_cooldown_until: Dict[str, float] = {}
         self._endpoint_fail_streak: Dict[str, int] = {}
 
-        # Auth / session state
         self.token: str = os.getenv("LOTTERY_TOKEN", "").strip()
         self.user_info: Dict[str, Any] = {}
         self.last_error: str = ""
@@ -106,7 +100,9 @@ class LotteryApiClient:
     def _auth_headers(self) -> Dict[str, str]:
         headers: Dict[str, str] = {}
         if self.token:
-            headers["Authorization"] = self.token if self.token.lower().startswith("bearer ") else f"Bearer {self.token}"
+            headers["Authorization"] = (
+                self.token if self.token.lower().startswith("bearer ") else f"Bearer {self.token}"
+            )
             headers["token"] = self.token
         return headers
 
@@ -293,9 +289,6 @@ class LotteryApiClient:
         page_no: int = 1,
         page_size: int = 20,
     ) -> Tuple[bool, List[Dict[str, Any]], str]:
-        """
-        Fetch game history for TRX 1M (type_id=13) or WinGo 30s (type_id=30).
-        """
         is_trx = int(type_id) == 13
         endpoints = (
             [
@@ -349,12 +342,7 @@ class LotteryApiClient:
         amount: float,
         mode: str = "REAL",
     ) -> Tuple[bool, str]:
-        """
-        Place a Big/Small bet with full debug logging for troubleshooting
-        API responses (including maintenance / payload / token issues).
-        """
         side_norm = (side or "").strip().upper()
-        # Common mapping: Big -> 2 (or 13), Small -> 1 (or 14) depending on backend
         select_type = 2 if side_norm in ("B", "BIG") else 1
         amt_int = max(1, int(round(float(amount))))
         chip_amount = 100 if amt_int % 100 == 0 else (10 if amt_int % 10 == 0 else 1)
@@ -416,3 +404,6 @@ class LotteryApiClient:
                 return False, msg
 
         return False, last_msg
+
+
+LotteryApiClient = SixLotteryClient
