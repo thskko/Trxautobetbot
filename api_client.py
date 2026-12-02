@@ -352,6 +352,14 @@ class SixLotteryClient:
 
         return False, [], self.last_error or "History fetch failed"
 
+    async def get_history_list(
+        self,
+        type_id: int,
+        page_no: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[bool, List[Dict[str, Any]], str]:
+        return await self.get_history(type_id=type_id, page_no=page_no, page_size=page_size)
+
     async def place_bet(
         self,
         *,
