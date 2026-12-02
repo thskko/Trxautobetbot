@@ -331,24 +331,29 @@ class SixLotteryClient:
                 "timestamp": int(time.time()),
             }
             payload["signature"] = _sign_payload(payload, self.DEFAULT_SIGN_KEY)
-            ok, data, _ = await self._request_json("POST", path, payload=payload, endpoint_tag=tag)
-            if ok and isinstance(data, dict):
-                code = data.get("code")
-                msg = str(data.get("msg") or data.get("message") or "")
-                inner = data.get("data")
-                rows: List[Dict[str, Any]] = []
-                if isinstance(inner, dict):
-                    for k in ("list", "records", "rows", "data"):
-                        if isinstance(inner.get(k), list):
-                            rows = inner[k]
-                            break
-                elif isinstance(inner, list):
-                    rows = inner
+            ok, data, status = await self._request_json("POST", path, payload=payload, endpoint_tag=tag)
+            code = data.get("code") if isinstance(data, dict) else None
+            msg = str((data.get("msg") or data.get("message") or "")) if isinstance(data, dict) else str(data)
+            inner = data.get("data") if isinstance(data, dict) else None
+            rows: List[Dict[str, Any]] = []
+            if isinstance(inner, dict):
+                for k in ("list", "records", "rows", "data"):
+                    if isinstance(inner.get(k), list):
+                        rows = inner[k]
+                        break
+            elif isinstance(inner, list):
+                rows = inner
 
-                if rows:
-                    return True, rows, msg or "OK"
-                if code in (0, 200, "0", "200") and isinstance(rows, list):
-                    return True, rows, msg or "OK"
+            print(
+                f"[HIST_DEBUG] typeId={type_id} path={path} ok={ok} status={status} "
+                f"code={code} msg={msg} rows_len={len(rows)}",
+                flush=True,
+            )
+
+            if ok and rows:
+                return True, rows, msg or "OK"
+            if ok and code in (0, 200, "0", "200") and isinstance(rows, list):
+                return True, rows, msg or "OK"
 
         return False, [], self.last_error or "History fetch failed"
 
