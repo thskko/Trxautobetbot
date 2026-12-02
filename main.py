@@ -7,7 +7,7 @@ from telegram import BotCommand, KeyboardButton, ReplyKeyboardMarkup, ReplyKeybo
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from api_client import SixLotteryClient
-from bankroll import BankrollState, VIRTUAL_START_BALANCE
+from bankroll import BankrollState, MIN_BET_UNIT, VIRTUAL_START_BALANCE
 
 
 SIGNAL_BOT_TOKEN = os.getenv("SIGNAL_BOT_TOKEN", "9204252768:AAGVjbFfPMGM4bBhdSGrD8Kc-Aq2Ba1Vk5g")
@@ -25,7 +25,7 @@ PORT = int(os.getenv("PORT", "10000"))
 SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
 SIGNAL_PASSWORD = os.getenv("SIGNAL_PASSWORD", "").strip()
 
-AUTO_REBALANCE_PCT = 10.0  # Auto-rebalance blocks every +10% growth from base balance
+AUTO_REBALANCE_PCT = 10.0  # Fallback percentage if base_b1 cannot step yet
 
 # Pure-ASCII Unicode escapes so mobile copy-paste never strips emojis/symbols
 WIN_ICON = "\u2705"
@@ -362,7 +362,7 @@ class SharedEngine:
         self.profit_target_value: float = 0.0
         self.session_start_balance: float = self.bankroll.current_balance
 
-        # Base balance reference for +10% Auto-Rebalance
+        # Base balance reference for rebalance tracking
         self.rebalance_base_balance: float = self.bankroll.current_balance
 
         self.client.on_token_updated = self._sync_from_bet_client
@@ -379,28 +379,57 @@ class SharedEngine:
     def reset_rebalance_base(self) -> None:
         self.rebalance_base_balance = self.bankroll.current_balance
 
+    def _current_base_b1(self) -> int:
+        if self.bankroll.block_steps and self.bankroll.block_steps[0]:
+            return int(self.bankroll.block_steps[0][0])
+        return MIN_BET_UNIT
+
+    def _required_balance_for_base_b1(self, target_b1: int) -> int:
+        steps_len = max(1, (self.bankroll.entry_end - self.bankroll.entry_start) + 1)
+        blocks = [
+            self.bankroll._build_block_steps(target_b1, steps_len),
+            self.bankroll._build_block_steps(target_b1 * 2, steps_len),
+            self.bankroll._build_block_steps(target_b1 * 4, steps_len),
+        ]
+        return sum(sum(s) for s in blocks)
+
     def check_and_apply_auto_rebalance(self) -> Optional[str]:
         """
-        Automatically recalculate blocks when current balance grows by >= 10%
-        over rebalance_base_balance (only when safely at step 0).
+        Auto-rebalance as soon as current balance reaches the exact threshold
+        required to step up base_b1 (e.g., 100 -> 200 requires 10,100), or
+        falls back to +10% once at the current base_b1 tier.
         """
-        base = self.rebalance_base_balance
         cur = self.bankroll.current_balance
-        if base <= 0 or cur <= 0:
+        if cur <= 0:
             return None
         if self.bankroll.block_step_idx != 0 or self.bankroll.waiting_two_wins_for_next_block:
             return None
 
-        threshold = base * (1.0 + AUTO_REBALANCE_PCT / 100.0)
-        if cur >= threshold:
-            old_blocks = list(self.bankroll.blocks)
+        cur_b1 = self._current_base_b1()
+        next_b1 = cur_b1 + MIN_BET_UNIT
+        req_for_next_b1 = self._required_balance_for_base_b1(next_b1)
+
+        old_blocks = list(self.bankroll.blocks)
+        old_b1 = cur_b1
+
+        if cur >= req_for_next_b1:
             self.bankroll.recalculate_blocks(force_reset_to_block1=True)
             self.rebalance_base_balance = cur
-            new_blocks = self.bankroll.blocks
+            new_b1 = self._current_base_b1()
             b1_steps = "/".join(str(x) for x in self.bankroll.block_steps[0]) if self.bankroll.block_steps else ""
-            if new_blocks != old_blocks:
-                return f"Blocks: {' / '.join(f'{x:,}' for x in new_blocks)} (B1: {b1_steps})"
+            if new_b1 != old_b1 or self.bankroll.blocks != old_blocks:
+                return f"B1 stepped {old_b1}->{new_b1} (B1: {b1_steps})"
+            return f"Blocks updated (B1: {b1_steps})"
+
+        base = self.rebalance_base_balance
+        if base > 0 and cur >= base * (1.0 + AUTO_REBALANCE_PCT / 100.0):
+            self.bankroll.recalculate_blocks(force_reset_to_block1=True)
+            self.rebalance_base_balance = cur
+            b1_steps = "/".join(str(x) for x in self.bankroll.block_steps[0]) if self.bankroll.block_steps else ""
+            if self.bankroll.blocks != old_blocks:
+                return f"Blocks: {' / '.join(f'{x:,}' for x in self.bankroll.blocks)} (B1: {b1_steps})"
             return f"Base updated to {cur:,.2f} (B1: {b1_steps})"
+
         return None
 
     def get_profit_target_amount(self) -> Optional[float]:
@@ -854,14 +883,14 @@ async def process_new_result(
                 f"{BAG_ICON} Bal: {engine.bankroll.current_balance:,.2f} | Net P/L: {engine.bankroll.session_net_pnl:+,.2f}",
             )
 
-            # Check +10% Auto-Rebalance on win
+            # Check Auto-Rebalance on win when next base_b1 threshold is reached
             if won:
                 rebal_msg = engine.check_and_apply_auto_rebalance()
                 if rebal_msg:
-                    engine.last_status_note = f"Auto-Rebalanced (+10%): {rebal_msg}"
+                    engine.last_status_note = f"Auto-Rebalanced: {rebal_msg}"
                     await notify_bet_admin(
                         autobet_app,
-                        f"{CYCLE_ICON} AUTO-REBALANCE (+10%) [{engine.bankroll.mode}]\n"
+                        f"{CYCLE_ICON} AUTO-REBALANCE [{engine.bankroll.mode}]\n"
                         f"{BAG_ICON} Bal: {engine.bankroll.current_balance:,.2f} | {rebal_msg}",
                     )
 
