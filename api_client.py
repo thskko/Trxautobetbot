@@ -1,9 +1,13 @@
 import asyncio
+import hashlib
+import json
 import time
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import aiohttp
 
 DEFAULT_BASE_URL = "https://6lotteryapi.com"
+EXCLUDED_SIGN_KEYS = {"signature", "track", "xosoBettingData"}
 
 
 def _digit_to_bs(digit: int) -> str:
@@ -41,6 +45,28 @@ def _extract_issue(row: Dict[str, Any]) -> str:
         if v is not None and str(v).strip():
             return str(v).strip()
     return ""
+
+
+def _sign_payload(raw_payload: Dict[str, Any], language: int = 7) -> Dict[str, Any]:
+    t: Dict[str, Any] = {
+        k: v for k, v in raw_payload.items()
+        if k not in ("signature", "timestamp")
+    }
+    t["language"] = int(language)
+    t["random"] = uuid.uuid4().hex
+
+    sorted_obj: Dict[str, Any] = {}
+    for key in sorted(t.keys()):
+        val = t[key]
+        if val is not None and val != "" and key not in EXCLUDED_SIGN_KEYS:
+            sorted_obj[key] = 0 if val == 0 else val
+
+    compact_json = json.dumps(sorted_obj, separators=(",", ":"), ensure_ascii=False)
+    sig = hashlib.md5(compact_json.encode("utf-8")).hexdigest().upper()
+
+    t["signature"] = sig
+    t["timestamp"] = int(time.time())
+    return t
 
 
 class SixLotteryClient:
@@ -187,8 +213,8 @@ class SixLotteryClient:
     async def login(self, username: str, password: str) -> Tuple[bool, str]:
         self.set_credentials(username, password)
         candidates = [
-            ("/api/webapi/Login", {"username": self.username, "password": self.password, "phonetype": 0}),
-            ("/api/webapi/login", {"mobile": self.username, "password": self.password, "phonetype": 0}),
+            ("/api/webapi/Login", _sign_payload({"username": self.username, "password": self.password, "phonetype": 0})),
+            ("/api/webapi/login", _sign_payload({"mobile": self.username, "password": self.password, "phonetype": 0})),
         ]
         last_msg = "Login failed"
 
@@ -255,12 +281,11 @@ class SixLotteryClient:
                 continue
             seen_paths.add(path)
 
-            payload = {
+            payload = _sign_payload({
                 "typeId": int(type_id),
                 "pageNo": int(page_no),
                 "pageSize": int(page_size),
-                "language": 0,
-            }
+            })
             ok, data, err = await self._request_json("POST", path, payload=payload, max_retries=0)
             code = data.get("code") if isinstance(data, dict) else None
             msg = str(data.get("msg") or data.get("message") or "") if isinstance(data, dict) else ""
@@ -318,7 +343,7 @@ class SixLotteryClient:
             await self.ensure_authenticated(force=True)
 
         for path in ("/api/webapi/GetUserAmount", "/api/webapi/getUserAmount"):
-            ok, data, err = await self._request_json("POST", path, payload={}, max_retries=0)
+            ok, data, err = await self._request_json("POST", path, payload=_sign_payload({}), max_retries=0)
             if not ok:
                 continue
             payload_data = data.get("data") if isinstance(data.get("data"), dict) else data
@@ -347,14 +372,13 @@ class SixLotteryClient:
                 return False, self.last_error or "Not authenticated"
 
         bet_type = 13 if str(side).upper() == "B" else 14
-        payload = {
+        payload = _sign_payload({
             "typeId": int(type_id),
             "issueNumber": str(issue_number),
             "betType": bet_type,
             "betCount": 1,
             "money": int(amount),
-            "language": 0,
-        }
+        })
         ok, data, err = await self._request_json("POST", "/api/webapi/GameBetting", payload=payload, max_retries=0)
         code = data.get("code") if isinstance(data, dict) else None
         msg = str(data.get("msg") or data.get("message") or "") if isinstance(data, dict) else ""
