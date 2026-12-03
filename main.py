@@ -95,8 +95,7 @@ class BotState:
         self.target_pnl: Optional[float] = None
 
         self.level_min: int = 2  # L2
-        self.level_max: int = 4  # L4
-        self.current_level: int = 1  # L1..L4
+        self.current_level: int = 1  # 1, 2, 3, 4, 5, 6, 7, 8, 9... until WIN
         self.block_index: int = 0  # 0..2 -> B1..B3
 
         self.last_seen_issue: str = ""
@@ -250,7 +249,7 @@ def _format_info_text() -> str:
     return (
         f"{E_INFO} INFO (CTW + 5D-ESN)\n"
         f"{E_GAME} Game: WINGO 30S | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str} | TRX:{trx_str}\n"
-        f"{E_CHART} WR: {wr}% (ctw_fast) | {E_PIN} Rng: L{state.level_min}\u2013L{state.level_max}\n"
+        f"{E_CHART} WR: {wr}% (ctw_fast) | {E_PIN} Cur: L{state.current_level}\n"
         f"{E_ROBOT} Core P(B): CTWf:59% CTWd:54% ESN:79%\n"
         f"{E_MONEY} Bal: {bal_val:,.2f} | {E_CASH} P/L: {state.net_pnl:+.2f} | {E_TARGET} Tgt: {tgt_str}\n\n"
         f"{E_BRICK} B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}{b1_mark}\n"
@@ -276,10 +275,8 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 state.current_level = 1
                 state.block_index = 0
             else:
-                if sig_lvl < state.level_max:
-                    state.current_level = sig_lvl + 1
-                else:
-                    state.current_level = state.level_max
+                # Advance level 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 ... until WIN
+                state.current_level = max(1, sig_lvl + 1)
 
     pending = state.pending_bet
     if not pending:
