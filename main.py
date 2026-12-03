@@ -48,6 +48,13 @@ BALANCE_CACHE_TTL = float(os.getenv("BALANCE_CACHE_TTL", "45.0"))
 
 BASE_STEPS = [100, 200, 500]
 BLOCK_MULTIPLIERS = [1, 2, 4]
+RANGE_OPTIONS: Dict[str, int] = {
+    "1-3": 1,
+    "2-4": 2,
+    "3-5": 3,
+    "4-6": 4,
+    "5-7": 5,
+}
 
 
 def _parse_int_id(val: Optional[str]) -> Optional[int]:
@@ -92,6 +99,7 @@ class BotState:
         self.auto_bet_on: bool = False
         self.mode: str = "VIRTUAL"  # "VIRTUAL" or "REAL"
         self.mode_menu_open: bool = False
+        self.range_menu_open: bool = False
 
         self.virtual_balance: float = 10_000_000.0
         self.real_balance: float = 0.0
@@ -101,7 +109,8 @@ class BotState:
         self.net_pnl: float = 0.0
         self.target_pnl: Optional[float] = None
 
-        self.level_min: int = 2  # L2
+        self.range_label: str = "1-3"
+        self.level_min: int = 1
         self.current_level: int = 1  # 1, 2, 3, 4, 5, 6, 7, 8, 9... until WIN
         self.block_index: int = 0  # 0..2 -> B1..B3
 
@@ -162,6 +171,11 @@ def _get_signal_bot(app: Application) -> Bot:
     return app.bot
 
 
+def _close_submenus() -> None:
+    state.mode_menu_open = False
+    state.range_menu_open = False
+
+
 def _reply_keyboard() -> ReplyKeyboardMarkup:
     if state.mode_menu_open:
         return ReplyKeyboardMarkup(
@@ -172,18 +186,24 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
             resize_keyboard=True,
         )
 
+    if state.range_menu_open:
+        return ReplyKeyboardMarkup(
+            [
+                ["1-3", "2-4", "3-5"],
+                ["4-6", "5-7", "Back"],
+            ],
+            resize_keyboard=True,
+        )
+
     trx_btn = "TRX [Active]" if ENABLE_TRX_LOOP else "TRX"
     wingo_btn = "WINGO [Active]" if state.active_game == "WINGO" else "WINGO"
     tgt_btn = "Target: OFF" if state.target_pnl is None else f"Target: {state.target_pnl:+.0f}"
     return ReplyKeyboardMarkup(
         [
-            [trx_btn, wingo_btn],
-            ["Login", "Balance"],
-            ["Start", "Stop"],
-            ["Mode"],
-            [f"Range ({state.level_min}-4)", tgt_btn],
-            ["Rebalance", "Reset"],
-            ["Info"],
+            [trx_btn, wingo_btn, "Info"],
+            ["Start", "Stop", "Mode"],
+            ["Range", tgt_btn],
+            ["Login", "Balance", "Rebalance", "Reset"],
         ],
         resize_keyboard=True,
     )
@@ -283,7 +303,7 @@ def _format_info_text() -> str:
     return (
         f"{E_INFO} INFO (CTW + 5D-ESN)\n"
         f"{E_GAME} Game: WINGO 30S | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str} | TRX:{trx_str}\n"
-        f"{E_CHART} WR: {wr}% (ctw_fast) | {E_PIN} Cur: L{state.current_level}\n"
+        f"{E_CHART} WR: {wr}% (ctw_fast) | {E_PIN} Cur: L{state.current_level} | Range: {state.range_label}\n"
         f"{E_ROBOT} Core P(B): CTWf:59% CTWd:54% ESN:79%\n"
         f"{E_MONEY} Bal: {bal_val:,.2f} | {E_CASH} P/L: {state.net_pnl:+.2f} | {E_TARGET} Tgt: {tgt_str}\n\n"
         f"{E_BRICK} B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}{b1_mark}\n"
@@ -496,7 +516,7 @@ async def _trx_poll_loop() -> None:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
-    state.mode_menu_open = False
+    _close_submenus()
     if update.message:
         await update.message.reply_text(
             f"{E_ROBOT} WINGO 30S Bot Ready (Signals -> Signal Channel, Bets -> Bet Bot).",
@@ -507,7 +527,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
-    state.mode_menu_open = False
+    _close_submenus()
     state.awaiting_username = True
     state.awaiting_password = False
     state.temp_username = ""
@@ -555,7 +575,7 @@ async def cmd_real(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.mode = "REAL"
-    state.mode_menu_open = False
+    _close_submenus()
     if update.message:
         await update.message.reply_text("Switched to REAL mode.", reply_markup=_reply_keyboard())
 
@@ -564,7 +584,7 @@ async def cmd_virtual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.mode = "VIRTUAL"
-    state.mode_menu_open = False
+    _close_submenus()
     if update.message:
         await update.message.reply_text("Switched to VIRTUAL mode.", reply_markup=_reply_keyboard())
 
@@ -620,13 +640,29 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if low == "mode":
+        _close_submenus()
         state.mode_menu_open = True
         await update.message.reply_text(
             f"Select Mode (Current: {state.mode}):",
             reply_markup=_reply_keyboard(),
         )
+    elif low == "range":
+        _close_submenus()
+        state.range_menu_open = True
+        await update.message.reply_text(
+            f"Select Range (Current: {state.range_label}):",
+            reply_markup=_reply_keyboard(),
+        )
+    elif raw in RANGE_OPTIONS:
+        state.range_label = raw
+        state.level_min = RANGE_OPTIONS[raw]
+        _close_submenus()
+        await update.message.reply_text(
+            f"Range updated: {state.range_label} (Start at L{state.level_min}, then 1,2,3... until WIN)",
+            reply_markup=_reply_keyboard(),
+        )
     elif low == "back":
-        state.mode_menu_open = False
+        _close_submenus()
         await update.message.reply_text("Main menu:", reply_markup=_reply_keyboard())
     elif low == "login":
         await cmd_login(update, context)
@@ -642,12 +678,6 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await cmd_autobet_on(update, context)
     elif low in ("stop", "autobet off"):
         await cmd_autobet_off(update, context)
-    elif low.startswith("range"):
-        state.level_min = 3 if state.level_min == 2 else 2
-        await update.message.reply_text(
-            f"Range updated: L{state.level_min}-L4",
-            reply_markup=_reply_keyboard(),
-        )
     elif low == "rebalance":
         state.block_index = 0
         state.current_level = 1
