@@ -418,9 +418,48 @@ class SixLotteryClient:
             "gameType": 2,
             "selectType": select_type,
         })
-        ok, data, err = await self._request_json("POST", "/api/webapi/GameBetting", payload=payload, max_retries=0)
-        code = data.get("code") if isinstance(data, dict) else None
-        msg = str(data.get("msg") or data.get("message") or "") if isinstance(data, dict) else ""
+
+        bet_timeout = aiohttp.ClientTimeout(total=3.5, connect=2.0, sock_read=3.0)
+        url = f"{self.base_url}/api/webapi/GameBetting"
+        ok = False
+        code: Any = None
+        msg = ""
+        err = ""
+
+        try:
+            session = await self._get_session()
+            async with session.post(
+                url,
+                json=payload,
+                headers=self._headers(),
+                timeout=bet_timeout,
+            ) as resp:
+                self.last_status_code = resp.status
+                raw_text = await resp.text()
+                if resp.status == 429:
+                    err = "HTTP 429 Too Many Requests"
+                    self.last_error = err
+                elif resp.status >= 400:
+                    err = f"HTTP {resp.status}: {raw_text[:120]}"
+                    self.last_error = err
+                else:
+                    try:
+                        data = await resp.json(content_type=None)
+                    except Exception:
+                        err = f"Non-JSON response: {raw_text[:120]}"
+                        self.last_error = err
+                    else:
+                        if isinstance(data, dict):
+                            code = data.get("code")
+                            msg = str(data.get("msg") or data.get("message") or "")
+                        self.last_error = ""
+                        ok = True
+        except asyncio.TimeoutError:
+            err = "Bet timeout (3.5s)"
+            self.last_error = err
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            self.last_error = err
 
         print(
             f"[BET_DEBUG] mode={mode} typeId={type_id} issue={issue_number} side={side} selectType={select_type} total_amt={total_amount} api_amt={api_amount} betCount={bet_count} ok={ok} code={code} msg={msg!r} err={err!r}",
@@ -429,4 +468,6 @@ class SixLotteryClient:
 
         if ok and code in (0, 200, "0", "200"):
             return True, msg or "Bet placed"
-        return False, err or msg or f"Bet rejected (code={code})"
+
+        combined_msg = err or msg or f"Bet rejected (code={code})"
+        return False, combined_msg
