@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import aiohttp
 
 DEFAULT_BASE_URL = "https://6lotteryapi.com"
+DEFAULT_ORIGIN = "https://6win598.com"
 EXCLUDED_SIGN_KEYS = {"signature", "track", "xosoBettingData"}
 
 
@@ -73,9 +74,11 @@ class SixLotteryClient:
     def __init__(
         self,
         base_url: str = DEFAULT_BASE_URL,
-        timeout_sec: float = 4.0,
+        origin_url: str = DEFAULT_ORIGIN,
+        timeout_sec: float = 5.0,
     ) -> None:
         self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        self.origin_url = (origin_url or DEFAULT_ORIGIN).rstrip("/")
         self.timeout_sec = timeout_sec
         self._session: Optional[aiohttp.ClientSession] = None
 
@@ -104,9 +107,9 @@ class SixLotteryClient:
         expires_at: float = 0.0,
     ) -> None:
         if token:
-            self.token = token
+            self.token = token.strip()
         if refresh_token:
-            self.refresh_token = refresh_token
+            self.refresh_token = refresh_token.strip()
         if expires_at:
             self.token_expires_at = expires_at
 
@@ -114,7 +117,7 @@ class SixLotteryClient:
         if self._session is None or self._session.closed:
             timeout = aiohttp.ClientTimeout(
                 total=self.timeout_sec,
-                connect=min(2.5, self.timeout_sec),
+                connect=min(3.0, self.timeout_sec),
                 sock_read=self.timeout_sec,
             )
             connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=60)
@@ -133,17 +136,21 @@ class SixLotteryClient:
         await self.close()
 
     def _headers(self) -> Dict[str, str]:
+        origin = self.origin_url
         headers = {
             "Content-Type": "application/json;charset=UTF-8",
             "Accept": "application/json, text/plain, */*",
-            "Origin": "https://6win598.com",
-            "Referer": "https://6win598.com/",
-            "Ar-Origin": "https://6win598.com",
+            "Origin": origin,
+            "Referer": f"{origin}/",
+            "Ar-Origin": origin,
+            "X-App-Type": "H5",
             "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36",
         }
         if self.token:
-            headers["Authorization"] = self.token if self.token.startswith("Bearer ") else f"Bearer {self.token}"
-            headers["token"] = self.token
+            raw_tok = self.token.strip()
+            bearer = raw_tok if raw_tok.lower().startswith("bearer ") else f"Bearer {raw_tok}"
+            headers["Authorization"] = bearer
+            headers["token"] = raw_tok.removeprefix("Bearer ").removeprefix("bearer ").strip()
         return headers
 
     async def _request_json(
@@ -239,9 +246,9 @@ class SixLotteryClient:
             )
             if code in (0, 200, "0", "200") or token:
                 if token:
-                    self.token = str(token)
-                    self.refresh_token = str(payload_data.get("refreshToken") or "")
-                    self.token_expires_at = time.time() + 3600.0
+                    self.token = str(token).strip()
+                    self.refresh_token = str(payload_data.get("refreshToken") or "").strip()
+                    self.token_expires_at = time.time() + 1500.0
                     if self.on_token_updated:
                         self.on_token_updated(self)
                 self.last_error = ""
@@ -253,12 +260,12 @@ class SixLotteryClient:
         return False, last_msg
 
     async def ensure_authenticated(self, force: bool = False) -> bool:
-        if not self.username or not self.password:
-            return False
         if "429" in str(self.last_error):
             return False
-        if not force and self.token and time.time() < self.token_expires_at - 60:
+        if not force and self.token and (self.token_expires_at == 0.0 or time.time() < self.token_expires_at - 60):
             return True
+        if not self.username or not self.password:
+            return bool(self.token)
         ok, _ = await self.login(self.username, self.password)
         return ok
 
