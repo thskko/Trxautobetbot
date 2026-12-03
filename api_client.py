@@ -157,10 +157,14 @@ class SixLotteryClient:
         headers = {
             "Content-Type": "application/json;charset=UTF-8",
             "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
             "Origin": origin,
             "Referer": f"{origin}/",
             "Ar-Origin": origin,
             "X-App-Type": "H5",
+            "Sec-Ch-Ua": '"Chromium";v="137", "Not/A)Brand";v="24"',
+            "Sec-Ch-Ua-Mobile": "?1",
+            "Sec-Ch-Ua-Platform": '"Android"',
             "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36",
         }
         if self.token:
@@ -236,9 +240,22 @@ class SixLotteryClient:
 
     async def login(self, username: str, password: str) -> Tuple[bool, str]:
         self.set_credentials(username, password)
+        base_fields = {
+            "username": self.username,
+            "pwd": self.password,
+            "phonetype": 1,
+            "logintype": "mobile",
+            "packId": "",
+            "deviceId": uuid.uuid4().hex,
+            "pixelId": "",
+            "fbcId": "",
+            "fbc": "",
+            "fbp": "",
+            "adId": "",
+        }
         candidates = [
-            ("/api/webapi/Login", _sign_payload({"username": self.username, "password": self.password, "phonetype": 0})),
-            ("/api/webapi/login", _sign_payload({"mobile": self.username, "password": self.password, "phonetype": 0})),
+            ("/api/webapi/Login", _sign_payload(base_fields)),
+            ("/api/webapi/login", _sign_payload(base_fields)),
         ]
         last_msg = "Login failed"
 
