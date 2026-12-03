@@ -1,13 +1,14 @@
 import asyncio
 import hashlib
 import json
+import os
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import aiohttp
 
 DEFAULT_BASE_URL = "https://6lotteryapi.com"
-DEFAULT_ORIGIN = "https://6win598.com"
+DEFAULT_ORIGIN = "https://6win343.com"
 EXCLUDED_SIGN_KEYS = {"signature", "track", "xosoBettingData"}
 
 
@@ -48,7 +49,7 @@ def _extract_issue(row: Dict[str, Any]) -> str:
     return ""
 
 
-def _sign_payload(raw_payload: Dict[str, Any], language: int = 7) -> Dict[str, Any]:
+def _build_sorted_sign_obj(raw_payload: Dict[str, Any], language: int = 7) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     t: Dict[str, Any] = {
         k: v for k, v in raw_payload.items()
         if k not in ("signature", "timestamp")
@@ -62,9 +63,25 @@ def _sign_payload(raw_payload: Dict[str, Any], language: int = 7) -> Dict[str, A
         if val is not None and val != "" and key not in EXCLUDED_SIGN_KEYS:
             sorted_obj[key] = 0 if val == 0 else val
 
-    compact_json = json.dumps(sorted_obj, separators=(",", ":"), ensure_ascii=False)
-    sig = hashlib.md5(compact_json.encode("utf-8")).hexdigest().upper()
+    return t, sorted_obj
 
+
+def _sign_payload(raw_payload: Dict[str, Any], language: int = 7) -> Dict[str, Any]:
+    t, sorted_obj = _build_sorted_sign_obj(raw_payload, language=language)
+    compact_json = json.dumps(sorted_obj, separators=(",", ":"), ensure_ascii=False)
+
+    # Allow optional env override if a secret/salt is ever configured on Render
+    prefix = os.getenv("SIGN_PREFIX", "")
+    suffix = os.getenv("SIGN_SUFFIX", "")
+    sign_mode = os.getenv("SIGN_MODE", "md5_json").strip().lower()
+
+    if sign_mode == "kv_md5":
+        kv_str = "&".join(f"{k}={v}" for k, v in sorted_obj.items())
+        raw_to_hash = f"{prefix}{kv_str}{suffix}"
+    else:
+        raw_to_hash = f"{prefix}{compact_json}{suffix}"
+
+    sig = hashlib.md5(raw_to_hash.encode("utf-8")).hexdigest().upper()
     t["signature"] = sig
     t["timestamp"] = int(time.time())
     return t
@@ -75,10 +92,11 @@ class SixLotteryClient:
         self,
         base_url: str = DEFAULT_BASE_URL,
         origin_url: str = DEFAULT_ORIGIN,
-        timeout_sec: float = 5.0,
+        timeout_sec: float = 6.0,
     ) -> None:
-        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
-        self.origin_url = (origin_url or DEFAULT_ORIGIN).rstrip("/")
+        env_origin = (os.getenv("SITE_ORIGIN") or os.getenv("ORIGIN_URL") or "").strip()
+        self.base_url = (os.getenv("API_BASE_URL") or base_url or DEFAULT_BASE_URL).rstrip("/")
+        self.origin_url = (env_origin or origin_url or DEFAULT_ORIGIN).rstrip("/")
         self.timeout_sec = timeout_sec
         self._session: Optional[aiohttp.ClientSession] = None
 
@@ -117,7 +135,7 @@ class SixLotteryClient:
         if self._session is None or self._session.closed:
             timeout = aiohttp.ClientTimeout(
                 total=self.timeout_sec,
-                connect=min(3.0, self.timeout_sec),
+                connect=min(3.5, self.timeout_sec),
                 sock_read=self.timeout_sec,
             )
             connector = aiohttp.TCPConnector(limit=10, ttl_dns_cache=60)
@@ -276,7 +294,7 @@ class SixLotteryClient:
         page_size: int = 20,
     ) -> Tuple[bool, List[Dict[str, Any]], str]:
         if int(type_id) in (13, 30):
-            endpoints = ("/api/webapi/GetTRXNoaverageEmerdList", "/api/webapi/GetNoaverageEmerdList")
+            endpoints = ("/api/webapi/GetNoaverageEmerdList", "/api/webapi/GetTRXNoaverageEmerdList")
         else:
             endpoints = ("/api/webapi/GetNoaverageEmerdList",)
 
@@ -355,7 +373,7 @@ class SixLotteryClient:
                 continue
             payload_data = data.get("data") if isinstance(data.get("data"), dict) else data
             for key in ("amount", "balance", "money", "userAmount"):
-                val = payload_data.get(key) if isinstance(payload_data, dict) else None
+                val = payload_data.get(key) if isinstance(data, dict) and isinstance(payload_data, dict) else None
                 if val is not None:
                     try:
                         return True, float(str(val).replace(",", "")), ""
