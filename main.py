@@ -41,7 +41,7 @@ E_STOP = "\u23f9"
 
 WINGO_TYPE_ID = 30
 TRX_TYPE_ID = 13
-WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", os.getenv("POLL_INTERVAL", "5.0")))
+WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", os.getenv("POLL_INTERVAL", "1.5")))
 TRX_POLL_INTERVAL = float(os.getenv("TRX_POLL_INTERVAL", "15.0"))
 ENABLE_TRX_LOOP = os.getenv("ENABLE_TRX_LOOP", "0").strip().lower() in ("1", "true", "yes", "on")
 BALANCE_CACHE_TTL = float(os.getenv("BALANCE_CACHE_TTL", "45.0"))
@@ -94,21 +94,11 @@ WINGO_SIGNAL_CHANNEL_ID = (
 
 
 def _compute_block_steps_from_balance(balance: float) -> List[List[int]]:
-    """
-    Split balance (in multiples of 100) into 3 blocks (1:2:4) and 3 levels each (1:2:4)
-    in exact multiples of 100 while using as much of the balance as cleanly possible.
-    """
     if balance < 300:
         return [row[:] for row in DEFAULT_BLOCK_STEPS]
 
     total_units = int(balance // 100)
-    # Keep a small safety buffer (1 unit if >= 10 units)
     usable_units = max(7, total_units - (1 if total_units >= 10 else 0))
-
-    # Each block's 3 levels use ratio 1:2:4 (sum = 7).
-    # Across 3 blocks in ratio 1:2:4 (sum = 7), total step-base weight = 7 * 7 = 49.
-    # For clean multiples of 100 where L1:L2:L3 = 1:2:4 inside every block,
-    # each block's base step-1 unit is bw * k, and levels are [1x, 2x, 4x] * 100.
     k = max(1, usable_units // 49)
 
     block_weights = [1, 2, 4]
@@ -129,7 +119,7 @@ class BotState:
         self.active_game: str = "WINGO"
         self.signal_on: bool = True
         self.auto_bet_on: bool = False
-        self.mode: str = "VIRTUAL"  # "VIRTUAL" or "REAL"
+        self.mode: str = "VIRTUAL"
         self.mode_menu_open: bool = False
         self.range_menu_open: bool = False
 
@@ -145,16 +135,14 @@ class BotState:
         self.range_label: str = "2-4"
         self.level_min: int = 2
         self.level_max: int = 4
-        self.current_level: int = 1  # Signal bot level: 1, 2, 3, 4, 5... until signal WIN
-        self.block_index: int = 0  # 0 -> B1, 1 -> B2, 2 -> B3
+        self.current_level: int = 1
+        self.block_index: int = 0
         self.block_steps: List[List[int]] = [row[:] for row in DEFAULT_BLOCK_STEPS]
 
-        # When max level in range is lost, pause betting and wait for 5 signal wins
         self.waiting_for_5_wins: bool = False
         self.signal_win_streak: int = 0
-        self.pending_block_target_after_5_wins: int = 1  # 1 -> B2, 2 -> B3
+        self.pending_block_target_after_5_wins: int = 1
 
-        # Track wins inside B2 / B3 to return to B1 after 5 wins
         self.block_wins_count: int = 0
 
         self.last_seen_issue: str = ""
@@ -168,6 +156,7 @@ class BotState:
         self.awaiting_password: bool = False
         self.temp_username: str = ""
         self.chat_ids: set[int] = set()
+        self.bg_tasks: set[asyncio.Task[Any]] = set()
 
         self.rate_limit_until: float = 0.0
         self.last_poll_at: float = 0.0
@@ -175,18 +164,9 @@ class BotState:
     def active_balance(self) -> float:
         return self.real_balance if self.mode == "REAL" else self.virtual_balance
 
-    def set_active_balance(self, new_bal: float) -> None:
-        if self.mode == "REAL":
-            self.real_balance = round(max(0.0, new_bal), 2)
-            if self.cached_real_balance is not None:
-                self.cached_real_balance = self.real_balance
-        else:
-            self.virtual_balance = round(max(0.0, new_bal), 2)
-
     def step_amount_for_level(self, lvl: int) -> int:
         b_idx = max(0, min(len(self.block_steps) - 1, self.block_index))
         steps = self.block_steps[b_idx]
-        # Map signal level into the 3 levels of the active block (1:2:4), scaling up if > 3
         rel_idx = max(0, lvl - self.level_min)
         base_idx = min(len(steps) - 1, rel_idx)
         extra_mult = 1
@@ -220,6 +200,12 @@ class BotState:
 
 state = BotState()
 _signal_bot: Optional[Bot] = None
+
+
+def _spawn_bg(coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    state.bg_tasks.add(task)
+    task.add_done_callback(state.bg_tasks.discard)
 
 
 def _get_signal_bot(app: Application) -> Bot:
@@ -267,24 +253,6 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
-
-
-def _main_keyboard() -> InlineKeyboardMarkup:
-    mode_label = "REAL" if state.mode == "REAL" else "VIRTUAL"
-    run_label = "RUN" if state.auto_bet_on else "STOP"
-    sig_label = "SIG:ON" if state.signal_on else "SIG:OFF"
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("Login", callback_data="cmd_login"),
-            InlineKeyboardButton("Balance", callback_data="cmd_balance"),
-            InlineKeyboardButton("Info", callback_data="cmd_info"),
-        ],
-        [
-            InlineKeyboardButton(f"Mode: {mode_label}", callback_data="cmd_toggle_mode"),
-            InlineKeyboardButton(f"AutoBet: {run_label}", callback_data="cmd_toggle_autobet"),
-            InlineKeyboardButton(sig_label, callback_data="cmd_toggle_signal"),
-        ],
-    ])
 
 
 async def _send_bet_log(app: Application, text: str) -> None:
@@ -385,15 +353,17 @@ async def _check_auto_rebalance_10pct(app: Application) -> None:
         details = _apply_rebalance_for_balance(bal)
         state.block_index = 0
         state.block_wins_count = 0
-        await _send_bet_log(
-            app,
-            f"{E_CHART} Auto-Rebalance (+10% reached: {old_bal:,.2f} -> {bal:,.2f}) -> B1\n{details}",
+        _spawn_bg(
+            _send_bet_log(
+                app,
+                f"{E_CHART} Auto-Rebalance (+10% reached: {old_bal:,.2f} -> {bal:,.2f}) -> B1\n{details}",
+            )
         )
 
 
 def _format_info_text() -> str:
     mode_str = f"{state.mode} ({'RUN' if state.auto_bet_on else 'STOP'})"
-    sig_str = f"ON ({int(WINGO_POLL_INTERVAL)}s)" if state.signal_on else "OFF"
+    sig_str = f"ON ({WINGO_POLL_INTERVAL:g}s)" if state.signal_on else "OFF"
     trx_str = "ON" if ENABLE_TRX_LOOP else "OFF"
     bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_pnl is None else f"{state.target_pnl:+.2f}"
@@ -425,6 +395,22 @@ def _format_info_text() -> str:
     )
 
 
+def _issue_matches(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return len(a) >= 3 and len(b) >= 3 and a[-3:] == b[-3:]
+
+
+def _pick_latest_item(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def _key(x: Dict[str, Any]) -> Tuple[int, str]:
+        iss = str(x.get("issue", ""))
+        return (int(iss) if iss.isdigit() else -1, iss)
+
+    return max(items, key=_key)
+
+
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
     short_issue = latest_issue[-3:]
 
@@ -432,16 +418,20 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
     sig_won: Optional[bool] = None
     if sig_pending:
         p_issue = str(sig_pending.get("issue", ""))
-        p_short = p_issue[-3:] if p_issue else ""
-        if p_issue == latest_issue or (p_short and p_short == short_issue):
+        if _issue_matches(p_issue, latest_issue):
             state.pending_signal = None
             sig_side = str(sig_pending.get("side", "B")).upper()
             sig_lvl = int(sig_pending.get("level", 1))
             tag = f"{sig_side}{sig_lvl}"
             sig_won = (sig_side == latest_bs)
 
+            print(
+                f"[SIG_DEBUG] settle issue={latest_issue}({short_issue}) result={latest_bs} pred={tag} won={sig_won}",
+                flush=True,
+            )
+
             if sig_won:
-                await _send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}")
+                _spawn_bg(_send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}"))
                 state.current_level = 1
 
                 if state.waiting_for_5_wins:
@@ -452,14 +442,18 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                         state.waiting_for_5_wins = False
                         state.signal_win_streak = 0
                         state.block_wins_count = 0
-                        await _send_bet_log(
-                            app,
-                            f"{E_WIN} 5 Signal Wins reached! Advancing to B{state.block_index + 1} (Range {state.range_label}).",
+                        _spawn_bg(
+                            _send_bet_log(
+                                app,
+                                f"{E_WIN} 5 Signal Wins reached! Advancing to B{state.block_index + 1} (Range {state.range_label}).",
+                            )
                         )
                     else:
-                        await _send_bet_log(
-                            app,
-                            f"{E_WAIT} Signal Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for B{state.pending_block_target_after_5_wins + 1}).",
+                        _spawn_bg(
+                            _send_bet_log(
+                                app,
+                                f"{E_WAIT} Signal Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for B{state.pending_block_target_after_5_wins + 1}).",
+                            )
                         )
             else:
                 next_lvl = max(1, sig_lvl + 1)
@@ -468,22 +462,28 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                     state.waiting_for_5_wins = True
                     state.signal_win_streak = 0
                     state.pending_block_target_after_5_wins = min(2, state.block_index + 1)
-                    await _send_bet_log(
-                        app,
-                        f"{E_WARN} Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1}. "
-                        f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} signal wins -> B{state.pending_block_target_after_5_wins + 1}.",
+                    _spawn_bg(
+                        _send_bet_log(
+                            app,
+                            f"{E_WARN} Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1}. "
+                            f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} signal wins -> B{state.pending_block_target_after_5_wins + 1}.",
+                        )
                     )
 
     pending = state.pending_bet
     if pending:
         p_bet_issue = str(pending.get("issue", ""))
-        p_bet_short = p_bet_issue[-3:] if p_bet_issue else ""
-        if p_bet_issue == latest_issue or (p_bet_short and p_bet_short == short_issue):
+        if _issue_matches(p_bet_issue, latest_issue):
             state.pending_bet = None
             side = str(pending["side"]).upper()
             amt = float(pending["amount"])
             mode = pending["mode"]
             won = (side == latest_bs)
+
+            print(
+                f"[BET_DEBUG] settle issue={latest_issue}({short_issue}) result={latest_bs} side={side} amt={amt} won={won}",
+                flush=True,
+            )
 
             if won:
                 payout = round(amt * 0.96, 2)
@@ -507,18 +507,22 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                     else:
                         extra_note = f"\n{E_PIN} B{state.block_index + 1} Win progress: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}"
 
-                await _send_bet_log(
-                    app,
-                    f"{E_WIN} WIN [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | +{payout:.2f}\n"
-                    f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{extra_note}",
+                _spawn_bg(
+                    _send_bet_log(
+                        app,
+                        f"{E_WIN} WIN [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | +{payout:.2f}\n"
+                        f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{extra_note}",
+                    )
                 )
             else:
                 state.net_pnl = round(state.net_pnl - amt, 2)
                 state.losses += 1
-                await _send_bet_log(
-                    app,
-                    f"{E_LOSS} LOSS [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
-                    f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+                _spawn_bg(
+                    _send_bet_log(
+                        app,
+                        f"{E_LOSS} LOSS [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
+                        f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+                    )
                 )
 
     if sig_won is True:
@@ -528,10 +532,12 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
 async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> None:
     if not items:
         return
-    latest = items[0]
-    latest_issue = str(latest["issue"])
-    latest_bs = str(latest["bs"]).upper()
+    latest = _pick_latest_item(items)
+    latest_issue = str(latest.get("issue", ""))
+    latest_bs = str(latest.get("bs", "")).upper()
 
+    if not latest_issue or latest_bs not in ("B", "S"):
+        return
     if latest_issue == state.last_seen_issue:
         return
     state.last_seen_issue = latest_issue
@@ -540,7 +546,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
 
     if state.target_pnl is not None and state.net_pnl >= state.target_pnl and state.auto_bet_on:
         state.auto_bet_on = False
-        await _send_bet_log(app, f"{E_TARGET} Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
+        _spawn_bg(_send_bet_log(app, f"{E_TARGET} Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped."))
 
     side, _, _, _, _ = state.predict_side(items)
     side_word = "BIG" if side == "B" else "SMALL"
@@ -550,25 +556,29 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     lvl = state.current_level
     blk = state.block_index + 1
 
+    print(
+        f"[NEW_ISSUE] latest={latest_issue}({latest_bs}) -> next={next_issue}({short_next}) pred={side}{lvl} blk=B{blk}",
+        flush=True,
+    )
+
     if state.signal_on and next_issue != state.last_sent_signal_issue:
         state.last_sent_signal_issue = next_issue
-        await _send_signal_channel(app, f"{short_next} \u2014 {side}{lvl}")
         state.pending_signal = {
             "issue": next_issue,
             "side": side,
             "level": lvl,
         }
+        _spawn_bg(_send_signal_channel(app, f"{short_next} \u2014 {side}{lvl}"))
 
-    if not state.auto_bet_on:
-        return
-
-    if state.waiting_for_5_wins:
+    if not state.auto_bet_on or state.waiting_for_5_wins:
         return
 
     if lvl < state.level_min or lvl > state.level_max:
-        await _send_bet_log(
-            app,
-            f"{E_WAIT} [WINGO 30S | {state.mode}] \u2022 {short_next} \u2014 L{lvl} ({side}) | Outside Range {state.range_label}",
+        _spawn_bg(
+            _send_bet_log(
+                app,
+                f"{E_WAIT} [WINGO 30S | {state.mode}] \u2022 {short_next} \u2014 L{lvl} ({side}) | Outside Range {state.range_label}",
+            )
         )
         return
 
@@ -577,7 +587,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if state.mode == "VIRTUAL":
         if state.virtual_balance < amt:
             state.auto_bet_on = False
-            await _send_bet_log(app, f"{E_WARN} VIRTUAL balance insufficient. Auto-Bet stopped.")
+            _spawn_bg(_send_bet_log(app, f"{E_WARN} VIRTUAL balance insufficient. Auto-Bet stopped."))
             return
         state.virtual_balance = round(state.virtual_balance - amt, 2)
         state.pending_bet = {
@@ -587,10 +597,12 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             "mode": "VIRTUAL",
             "level": lvl,
         }
-        await _send_bet_log(
-            app,
-            f"{E_TARGET} BET [WINGO 30S | VIRTUAL] \u2022 {short_next} \u2014 {side_word} (L{lvl} | Range {state.range_label})\n"
-            f"{E_MONEY} Amount: {amt:,} | Block {blk}",
+        _spawn_bg(
+            _send_bet_log(
+                app,
+                f"{E_TARGET} BET [WINGO 30S | VIRTUAL] \u2022 {short_next} \u2014 {side_word} (L{lvl} | Range {state.range_label})\n"
+                f"{E_MONEY} Amount: {amt:,} | Block {blk}",
+            )
         )
         return
 
@@ -612,15 +624,21 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             "mode": "REAL",
             "level": lvl,
         }
-        await _send_bet_log(
-            app,
-            f"{E_TARGET} BET [WINGO 30S | REAL] \u2022 {short_next} \u2014 {side_word} (L{lvl} | Range {state.range_label})\n"
-            f"{E_MONEY} Amount: {amt:,} | Block {blk}",
+        _spawn_bg(
+            _send_bet_log(
+                app,
+                f"{E_TARGET} BET [WINGO 30S | REAL] \u2022 {short_next} \u2014 {side_word} (L{lvl} | Range {state.range_label})\n"
+                f"{E_MONEY} Amount: {amt:,} | Block {blk}",
+            )
         )
     else:
-        await _send_bet_log(
-            app,
-            f"{E_WARN} BET FAILED [WINGO 30S | REAL] \u2022 {short_next} (L{lvl}) | Error: {bet_msg}",
+        if "settled" in str(bet_msg).lower():
+            print(f"[BET_SKIP_SETTLED] issue={next_issue} msg={bet_msg}", flush=True)
+        _spawn_bg(
+            _send_bet_log(
+                app,
+                f"{E_WARN} BET FAILED [WINGO 30S | REAL] \u2022 {short_next} (L{lvl}) | Error: {bet_msg}",
+            )
         )
 
 
@@ -630,7 +648,7 @@ async def _wingo_poll_loop(app: Application) -> None:
         try:
             now = time.time()
             if now < state.rate_limit_until:
-                await asyncio.sleep(min(2.0, state.rate_limit_until - now))
+                await asyncio.sleep(min(1.5, state.rate_limit_until - now))
                 continue
 
             async with state.poll_lock:
@@ -644,7 +662,7 @@ async def _wingo_poll_loop(app: Application) -> None:
             if ok and items:
                 await _process_new_issue(app, items)
             elif "429" in err or "frequent" in err.lower():
-                state.rate_limit_until = time.time() + 12.0
+                state.rate_limit_until = time.time() + 10.0
 
         except asyncio.CancelledError:
             break
@@ -956,6 +974,10 @@ async def _run_all() -> None:
     finally:
         wingo_task.cancel()
         trx_task.cancel()
+        for t in list(state.bg_tasks):
+            t.cancel()
+        if state.bg_tasks:
+            await asyncio.gather(*state.bg_tasks, return_exceptions=True)
         if app.updater:
             await app.updater.stop()
         await app.stop()
