@@ -400,12 +400,21 @@ class SixLotteryClient:
             if not ok_auth:
                 return False, self.last_error or "Not authenticated"
 
+        total_amount = max(1, int(amount))
+        base_unit = 100
+        if total_amount % base_unit == 0:
+            api_amount = base_unit
+            bet_count = max(1, total_amount // base_unit)
+        else:
+            api_amount = total_amount
+            bet_count = 1
+
         select_type = 13 if str(side).upper() == "B" else 14
         payload = _sign_payload({
             "typeId": int(type_id),
             "issuenumber": str(issue_number),
-            "amount": int(amount),
-            "betCount": 1,
+            "amount": api_amount,
+            "betCount": bet_count,
             "gameType": 2,
             "selectType": select_type,
         })
@@ -414,7 +423,7 @@ class SixLotteryClient:
         msg = str(data.get("msg") or data.get("message") or "") if isinstance(data, dict) else ""
 
         print(
-            f"[BET_DEBUG] mode={mode} typeId={type_id} issue={issue_number} side={side} selectType={select_type} amt={int(amount)} ok={ok} code={code} msg={msg!r} err={err!r}",
+            f"[BET_DEBUG] mode={mode} typeId={type_id} issue={issue_number} side={side} selectType={select_type} total_amt={total_amount} api_amt={api_amount} betCount={bet_count} ok={ok} code={code} msg={msg!r} err={err!r}",
             flush=True,
         )
 
