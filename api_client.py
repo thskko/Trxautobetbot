@@ -380,7 +380,10 @@ class SixLotteryClient:
                         return True, float(str(val).replace(",", "")), ""
                     except ValueError:
                         pass
-            return False, 0.0, str(data.get("msg") or "Balance field missing")
+            msg = str(data.get("msg") or data.get("message") or "Balance field missing")
+            if "frequent" in msg.lower():
+                self.last_error = "HTTP 429 Too Many Requests"
+            return False, 0.0, msg
 
         return False, 0.0, self.last_error or "Balance fetch failed"
 
@@ -397,20 +400,21 @@ class SixLotteryClient:
             if not ok_auth:
                 return False, self.last_error or "Not authenticated"
 
-        bet_type = 13 if str(side).upper() == "B" else 14
+        select_type = 13 if str(side).upper() == "B" else 14
         payload = _sign_payload({
             "typeId": int(type_id),
-            "issueNumber": str(issue_number),
-            "betType": bet_type,
+            "issuenumber": str(issue_number),
+            "amount": int(amount),
             "betCount": 1,
-            "money": int(amount),
+            "gameType": 2,
+            "selectType": select_type,
         })
         ok, data, err = await self._request_json("POST", "/api/webapi/GameBetting", payload=payload, max_retries=0)
         code = data.get("code") if isinstance(data, dict) else None
         msg = str(data.get("msg") or data.get("message") or "") if isinstance(data, dict) else ""
 
         print(
-            f"[BET_DEBUG] mode={mode} typeId={type_id} issue={issue_number} side={side} amt={amount} ok={ok} code={code} msg={msg!r} err={err!r}",
+            f"[BET_DEBUG] mode={mode} typeId={type_id} issue={issue_number} side={side} selectType={select_type} amt={int(amount)} ok={ok} code={code} msg={msg!r} err={err!r}",
             flush=True,
         )
 
