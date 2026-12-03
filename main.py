@@ -83,6 +83,7 @@ class BotState:
 
         self.last_seen_issue: str = ""
         self.pending_bet: Optional[Dict[str, Any]] = None
+        self.pending_signal: Optional[Dict[str, Any]] = None
         self.wins: int = 0
         self.losses: int = 0
 
@@ -240,6 +241,21 @@ def _format_info_text() -> str:
 
 
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
+    short_issue = latest_issue[-3:]
+
+    # Settle signal channel status in original style:  WIN  286 (S2) 
+    sig_pending = state.pending_signal
+    if sig_pending and str(sig_pending.get("issue")) == str(latest_issue):
+        state.pending_signal = None
+        sig_side = str(sig_pending.get("side", "B"))
+        sig_lvl = int(sig_pending.get("level", 1))
+        tag = f"{sig_side}{sig_lvl}"
+        if sig_side == latest_bs:
+            await _send_signal_channel(app, f" WIN  {short_issue} ({tag}) ")
+        else:
+            await _send_signal_channel(app, f" LOSS  {short_issue} ({tag})")
+
+    # Settle bet bot status in original style
     pending = state.pending_bet
     if not pending:
         return
@@ -267,7 +283,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
         state.block_index = 0
         await _send_bet_log(
             app,
-            f" WIN [WINGO 30S | {mode}]  {latest_issue[-3:]} (Result: {latest_bs}) | +{payout:.2f}\n"
+            f" WIN [WINGO 30S | {mode}]  {short_issue} (Result: {latest_bs}) | +{payout:.2f}\n"
             f" Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
         )
     else:
@@ -283,7 +299,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 state.block_index = 0
         await _send_bet_log(
             app,
-            f" LOSS [WINGO 30S | {mode}]  {latest_issue[-3:]} (Result: {latest_bs}) | -{amt:.2f}\n"
+            f" LOSS [WINGO 30S | {mode}]  {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
             f" Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
         )
 
@@ -299,7 +315,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         return
     state.last_seen_issue = latest_issue
 
-    # 1. Settle previous issue bet immediately
+    # 1. Settle previous issue bet & signal immediately
     await _settle_pending_if_resolved(app, latest_issue, latest_bs)
 
     # Target check
@@ -311,17 +327,21 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     side, _, _, _, _ = state.predict_side(items)
     side_word = "BIG" if side == "B" else "SMALL"
     next_issue = str(int(latest_issue) + 1) if latest_issue.isdigit() else latest_issue
+    short_next = next_issue[-3:]
 
     lvl = state.current_level
     blk = state.block_index + 1
     amt = state.step_amount()
 
-    # Send signal ONLY to dedicated WINGO signal channel
+    # Send signal in original style: 291  B1 
     if state.signal_on:
-        await _send_signal_channel(
-            app,
-            f" SIG [WINGO 30S]  {next_issue[-3:]}  {side_word} (L{lvl} | B{blk} | {amt:,})",
-        )
+        fire = " " if lvl >= state.level_min else ""
+        await _send_signal_channel(app, f"{short_next}  {side}{lvl}{fire}")
+        state.pending_signal = {
+            "issue": next_issue,
+            "side": side,
+            "level": lvl,
+        }
 
     if not state.auto_bet_on:
         return
@@ -329,7 +349,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if lvl < state.level_min:
         await _send_bet_log(
             app,
-            f" [WINGO 30S | {state.mode}]  {next_issue[-3:]}  L{lvl} ({side}) | Skip (Waiting L{state.level_min})",
+            f" [WINGO 30S | {state.mode}]  {short_next}  L{lvl} ({side}) | Skip (Waiting L{state.level_min})",
         )
         return
 
@@ -349,7 +369,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         }
         await _send_bet_log(
             app,
-            f" BET [WINGO 30S | VIRTUAL]  {next_issue[-3:]}  {side_word} (L{lvl})\n"
+            f" BET [WINGO 30S | VIRTUAL]  {short_next}  {side_word} (L{lvl})\n"
             f" Amount: {amt:,} | Block {blk}",
         )
         return
@@ -375,13 +395,13 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         }
         await _send_bet_log(
             app,
-            f" BET [WINGO 30S | REAL]  {next_issue[-3:]}  {side_word} (L{lvl})\n"
+            f" BET [WINGO 30S | REAL]  {short_next}  {side_word} (L{lvl})\n"
             f" Amount: {amt:,} | Block {blk}",
         )
     else:
         await _send_bet_log(
             app,
-            f" BET FAILED [WINGO 30S | REAL]  {next_issue[-3:]} (L{lvl}) | Error: {bet_msg}",
+            f" BET FAILED [WINGO 30S | REAL]  {short_next} (L{lvl}) | Error: {bet_msg}",
         )
 
 
