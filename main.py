@@ -33,7 +33,7 @@ TRX_SIGNAL_BOT_TOKEN = os.getenv(
     "9204252768:AAGVjbFfPMGM4bBhdSGrD8Kc-Aq2Ba1Vk5g",
 ).strip()
 TRX_SIGNAL_CHANNEL_ID = int(os.getenv("SIGNAL_CHANNEL_ID", "-1005916088541"))
-TRX_TYPE_ID = int(os.getenv("GAME_TYPE_ID", "30"))
+TRX_TYPE_ID = int(os.getenv("TRX_TYPE_ID", "13"))
 
 # --- WinGo 30s Signal Config ---
 WINGO_SIGNAL_BOT_TOKEN = (
@@ -41,7 +41,7 @@ WINGO_SIGNAL_BOT_TOKEN = (
     or "9233100136:AAHnGosz2h-liWeWUW1GI2F79KrsWMIfYX8"
 ).strip()
 WINGO_SIGNAL_CHANNEL_ID = int(os.getenv("WINGO_SIGNAL_CHANNEL_ID", "-1005762378043"))
-WINGO_TYPE_ID = int(os.getenv("GAME_TYPE_ID", "30"))
+WINGO_TYPE_ID = int(os.getenv("WINGO_TYPE_ID", "30"))
 
 # --- Auto-Bet Bot Config ---
 AUTOBET_BOT_TOKEN = (
@@ -50,8 +50,8 @@ AUTOBET_BOT_TOKEN = (
     or "9000137926:AAFQi-c7aUyGn_ljfoctYtYw-7FKMwUkmcw"
 ).strip()
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "6492719468"))
-POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "10.0"))
-WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", "10.0"))
+POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "15.0"))
+WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", "15.0"))
 PORT = int(os.getenv("PORT", "10000"))
 
 SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
