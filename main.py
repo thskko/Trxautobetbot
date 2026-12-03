@@ -1,23 +1,37 @@
 import asyncio
+import logging
 import math
 import os
 import random
 import time
 from typing import Dict, List, Optional, Tuple
+
 from aiohttp import web
 from telegram import BotCommand, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.error import RetryAfter, TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.request import HTTPXRequest
 
 from api_client import SixLotteryClient
 from bankroll import BankrollState, GATE_WINS_REQUIRED, MIN_BET_UNIT, VIRTUAL_START_BALANCE
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("telegram").setLevel(logging.WARNING)
+logging.getLogger("telegram.ext").setLevel(logging.WARNING)
+logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 
 # --- TRX WinGo (1Min) Signal Config ---
 TRX_SIGNAL_BOT_TOKEN = os.getenv(
     "SIGNAL_BOT_TOKEN",
     "9204252768:AAGVjbFfPMGM4bBhdSGrD8Kc-Aq2Ba1Vk5g",
-)
+).strip()
 TRX_SIGNAL_CHANNEL_ID = int(os.getenv("SIGNAL_CHANNEL_ID", "-1005916088541"))
 TRX_TYPE_ID = int(os.getenv("GAME_TYPE_ID", "13"))
 
@@ -34,7 +48,7 @@ AUTOBET_BOT_TOKEN = (
     os.getenv("AUTO_BET_BOT_TOKEN")
     or os.getenv("AUTOBET_BOT_TOKEN")
     or "9000137926:AAFQi-c7aUyGn_ljfoctYtYw-7FKMwUkmcw"
-)
+).strip()
 ADMIN_USER_ID = int(os.getenv("ADMIN_USER_ID", "6492719468"))
 POLL_INTERVAL = float(os.getenv("POLL_INTERVAL", "5.0"))
 WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", "5.0"))
@@ -44,7 +58,6 @@ SIGNAL_USERNAME = os.getenv("SIGNAL_USERNAME", "").strip()
 SIGNAL_PASSWORD = os.getenv("SIGNAL_PASSWORD", "").strip()
 
 AUTO_REBALANCE_PCT = 10.0
-RANGE_PRESETS = ("1-3", "2-4", "3-5", "4-6", "5-7")
 
 # Pure-ASCII Unicode escapes so mobile copy-paste never strips emojis/symbols
 WIN_ICON = "\u2705"
@@ -584,11 +597,8 @@ async def safe_send_message(
         except RetryAfter as rf:
             wait_s = min(float(getattr(rf, "retry_after", 2.0)), 5.0)
             await asyncio.sleep(wait_s)
-        except (asyncio.TimeoutError, TelegramError) as exc:
+        except (asyncio.TimeoutError, TelegramError, Exception) as exc:
             print(f"[TG SEND] Attempt {attempt + 1} error ({chat_id}): {exc}", flush=True)
-            await asyncio.sleep(0.5)
-        except Exception as exc:
-            print(f"[TG SEND] Unknown error ({chat_id}): {exc}", flush=True)
             await asyncio.sleep(0.5)
     return False
 
@@ -1353,6 +1363,23 @@ async def start_web_server() -> web.AppRunner:
     return runner
 
 
+def build_bot_app(token: str) -> Application:
+    req = HTTPXRequest(
+        connection_pool_size=8,
+        connect_timeout=15.0,
+        read_timeout=30.0,
+        write_timeout=15.0,
+        pool_timeout=30.0,
+    )
+    return (
+        Application.builder()
+        .token(token)
+        .request(req)
+        .get_updates_request(req)
+        .build()
+    )
+
+
 async def run_all_bots() -> None:
     web_runner = await start_web_server()
 
@@ -1366,13 +1393,9 @@ async def run_all_bots() -> None:
     for st in engine.streams.values():
         st.signal_status = init_status
 
-    trx_signal_app = Application.builder().token(TRX_SIGNAL_BOT_TOKEN).build()
-    wingo_signal_app = (
-        Application.builder().token(WINGO_SIGNAL_BOT_TOKEN).build()
-        if WINGO_SIGNAL_BOT_TOKEN
-        else None
-    )
-    autobet_app = Application.builder().token(AUTOBET_BOT_TOKEN).build()
+    trx_signal_app = build_bot_app(TRX_SIGNAL_BOT_TOKEN)
+    wingo_signal_app = build_bot_app(WINGO_SIGNAL_BOT_TOKEN) if WINGO_SIGNAL_BOT_TOKEN else None
+    autobet_app = build_bot_app(AUTOBET_BOT_TOKEN)
 
     autobet_app.add_handler(CommandHandler("start", cmd_menu))
     autobet_app.add_handler(CommandHandler("menu", cmd_menu))
@@ -1397,10 +1420,8 @@ async def run_all_bots() -> None:
         await wingo_signal_app.start()
     await autobet_app.start()
 
-    await trx_signal_app.updater.start_polling(drop_pending_updates=True)
-    if wingo_signal_app:
-        await wingo_signal_app.updater.start_polling(drop_pending_updates=True)
-    await autobet_app.updater.start_polling(drop_pending_updates=True)
+    if autobet_app.updater:
+        await autobet_app.updater.start_polling(drop_pending_updates=True)
 
     tasks: Dict[str, asyncio.Task] = {
         "TRX": asyncio.create_task(poll_game_loop("TRX", POLL_INTERVAL, trx_signal_app, autobet_app)),
@@ -1421,10 +1442,8 @@ async def run_all_bots() -> None:
         wd_task.cancel()
         for t in tasks.values():
             t.cancel()
-        await autobet_app.updater.stop()
-        if wingo_signal_app:
-            await wingo_signal_app.updater.stop()
-        await trx_signal_app.updater.stop()
+        if autobet_app.updater:
+            await autobet_app.updater.stop()
         await autobet_app.stop()
         if wingo_signal_app:
             await wingo_signal_app.stop()
