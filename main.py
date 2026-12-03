@@ -243,7 +243,6 @@ def _format_info_text() -> str:
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
     short_issue = latest_issue[-3:]
 
-    # Settle signal channel status in original style:  WIN  286 (S2) 
     sig_pending = state.pending_signal
     if sig_pending and str(sig_pending.get("issue")) == str(latest_issue):
         state.pending_signal = None
@@ -255,7 +254,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
         else:
             await _send_signal_channel(app, f" LOSS  {short_issue} ({tag})")
 
-    # Settle bet bot status in original style
     pending = state.pending_bet
     if not pending:
         return
@@ -315,15 +313,12 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         return
     state.last_seen_issue = latest_issue
 
-    # 1. Settle previous issue bet & signal immediately
     await _settle_pending_if_resolved(app, latest_issue, latest_bs)
 
-    # Target check
     if state.target_pnl is not None and state.net_pnl >= state.target_pnl and state.auto_bet_on:
         state.auto_bet_on = False
         await _send_bet_log(app, f" Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
 
-    # 2. Predict for next issue
     side, _, _, _, _ = state.predict_side(items)
     side_word = "BIG" if side == "B" else "SMALL"
     next_issue = str(int(latest_issue) + 1) if latest_issue.isdigit() else latest_issue
@@ -333,10 +328,9 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     blk = state.block_index + 1
     amt = state.step_amount()
 
-    # Send signal in original style: 291  B1 
+    # Signal channel without fire emoji: 291  B1
     if state.signal_on:
-        fire = " " if lvl >= state.level_min else ""
-        await _send_signal_channel(app, f"{short_next}  {side}{lvl}{fire}")
+        await _send_signal_channel(app, f"{short_next}  {side}{lvl}")
         state.pending_signal = {
             "issue": next_issue,
             "side": side,
@@ -353,7 +347,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
         return
 
-    # 3. Execute bet immediately
     if state.mode == "VIRTUAL":
         if state.virtual_balance < amt:
             state.auto_bet_on = False
@@ -374,7 +367,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
         return
 
-    # REAL mode
     ok_bet, bet_msg = await state.client.place_bet(
         type_id=WINGO_TYPE_ID,
         issue_number=next_issue,
