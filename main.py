@@ -1,10 +1,9 @@
 import asyncio
-import html
 import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from aiohttp import web
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -18,13 +17,45 @@ from api_client import SixLotteryClient
 
 WINGO_TYPE_ID = 30
 TRX_TYPE_ID = 13
-WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", "4.0"))
+WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", os.getenv("POLL_INTERVAL", "5.0")))
 TRX_POLL_INTERVAL = float(os.getenv("TRX_POLL_INTERVAL", "15.0"))
 ENABLE_TRX_LOOP = os.getenv("ENABLE_TRX_LOOP", "0").strip().lower() in ("1", "true", "yes", "on")
 BALANCE_CACHE_TTL = float(os.getenv("BALANCE_CACHE_TTL", "45.0"))
 
 BASE_STEPS = [100, 200, 500]
 BLOCK_MULTIPLIERS = [1, 2, 4]
+
+
+def _parse_int_id(val: Optional[str]) -> Optional[int]:
+    if not val:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+ADMIN_USER_ID = _parse_int_id(os.getenv("ADMIN_USER_ID"))
+AUTO_BET_BOT_TOKEN = (
+    os.getenv("AUTO_BET_BOT_TOKEN")
+    or os.getenv("BOT_TOKEN")
+    or os.getenv("TELEGRAM_BOT_TOKEN")
+    or ""
+).strip()
+
+WINGO_SIGNAL_BOT_TOKEN = (
+    os.getenv("WINGO_SIGNAL_BOT_TOKEN")
+    or os.getenv("SIGNAL_BOT_TOKEN")
+    or AUTO_BET_BOT_TOKEN
+).strip()
+
+WINGO_SIGNAL_CHANNEL_ID = (
+    _parse_int_id(os.getenv("WINGO_SIGNAL_CHANNEL_ID"))
+    or _parse_int_id(os.getenv("SIGNAL_CHANNEL_ID"))
+)
 
 
 class BotState:
@@ -52,7 +83,6 @@ class BotState:
 
         self.last_seen_issue: str = ""
         self.pending_bet: Optional[Dict[str, Any]] = None
-        self.history_bs: List[str] = []
         self.wins: int = 0
         self.losses: int = 0
 
@@ -71,7 +101,6 @@ class BotState:
 
     def predict_side(self, items: List[Dict[str, Any]]) -> Tuple[str, int, int, int, int]:
         bs_list = [str(x.get("bs", "")).upper() for x in items if str(x.get("bs", "")).upper() in ("B", "S")]
-        # items are usually newest-first; reverse to chronological if needed
         recent = list(reversed(bs_list[:20])) if len(bs_list) >= 2 else bs_list
         b_cnt = sum(1 for x in recent if x == "B")
         s_cnt = sum(1 for x in recent if x == "S")
@@ -95,6 +124,16 @@ class BotState:
 
 
 state = BotState()
+_signal_bot: Optional[Bot] = None
+
+
+def _get_signal_bot(app: Application) -> Bot:
+    global _signal_bot
+    if WINGO_SIGNAL_BOT_TOKEN and WINGO_SIGNAL_BOT_TOKEN != AUTO_BET_BOT_TOKEN:
+        if _signal_bot is None:
+            _signal_bot = Bot(token=WINGO_SIGNAL_BOT_TOKEN)
+        return _signal_bot
+    return app.bot
 
 
 def _main_keyboard() -> InlineKeyboardMarkup:
@@ -115,14 +154,28 @@ def _main_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-async def _broadcast(app: Application, text: str) -> None:
-    if not state.chat_ids:
-        return
-    for cid in list(state.chat_ids):
+async def _send_bet_log(app: Application, text: str) -> None:
+    targets = set(state.chat_ids)
+    if ADMIN_USER_ID is not None:
+        targets.add(ADMIN_USER_ID)
+    for cid in targets:
         try:
             await app.bot.send_message(chat_id=cid, text=text)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[BET_MSG_ERR] chat_id={cid} err={exc}", flush=True)
+
+
+async def _send_signal_channel(app: Application, text: str) -> None:
+    if not state.signal_on:
+        return
+    if WINGO_SIGNAL_CHANNEL_ID is None:
+        print("[SIGNAL_ERR] WINGO_SIGNAL_CHANNEL_ID / SIGNAL_CHANNEL_ID is not set.", flush=True)
+        return
+    sig_bot = _get_signal_bot(app)
+    try:
+        await sig_bot.send_message(chat_id=WINGO_SIGNAL_CHANNEL_ID, text=text)
+    except Exception as exc:
+        print(f"[SIGNAL_ERR] channel_id={WINGO_SIGNAL_CHANNEL_ID} err={exc}", flush=True)
 
 
 async def _fetch_real_balance_cached(force: bool = False) -> Tuple[bool, float, str]:
@@ -167,22 +220,22 @@ def _format_info_text() -> str:
     b2 = [int(x * BLOCK_MULTIPLIERS[1]) for x in BASE_STEPS]
     b3 = [int(x * BLOCK_MULTIPLIERS[2]) for x in BASE_STEPS]
 
-    b1_mark = " ✅ (Active)" if state.block_index == 0 else ""
-    b2_mark = " ✅ (Active)" if state.block_index == 1 else ""
-    b3_mark = " ✅ (Active)" if state.block_index == 2 else ""
+    b1_mark = "  (Active)" if state.block_index == 0 else ""
+    b2_mark = "  (Active)" if state.block_index == 1 else ""
+    b3_mark = "  (Active)" if state.block_index == 2 else ""
 
     tot_games = state.wins + state.losses
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
 
     return (
-        "📊 INFO (CTW + 5D-ESN)\n"
-        f"🎮 Game: WINGO 30S | 🤖 {mode_str} | 📡 Sig: {sig_str} | TRX:{trx_str}\n"
-        f"📈 WR: {wr}% (ctw_fast) | 📍 Rng: L{state.level_min}–L{state.level_max}\n"
-        "🤖 Core P(B): CTWf:59% CTWd:54% ESN:79%\n"
-        f"💰 Bal: {bal_val:,.2f} | 💵 P/L: {state.net_pnl:+.2f} | 🎯 Tgt: {tgt_str}\n\n"
-        f"🧱 B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}{b1_mark}\n"
-        f"🧱 B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}{b2_mark}\n"
-        f"🧱 B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}{b3_mark}"
+        " INFO (CTW + 5D-ESN)\n"
+        f" Game: WINGO 30S |  {mode_str} |  Sig: {sig_str} | TRX:{trx_str}\n"
+        f" WR: {wr}% (ctw_fast) |  Rng: L{state.level_min}L{state.level_max}\n"
+        " Core P(B): CTWf:59% CTWd:54% ESN:79%\n"
+        f" Bal: {bal_val:,.2f} |  P/L: {state.net_pnl:+.2f} |  Tgt: {tgt_str}\n\n"
+        f" B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}{b1_mark}\n"
+        f" B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}{b2_mark}\n"
+        f" B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}{b3_mark}"
     )
 
 
@@ -212,10 +265,10 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 state.cached_real_balance = state.real_balance
         state.current_level = 1
         state.block_index = 0
-        await _broadcast(
+        await _send_bet_log(
             app,
-            f"✅ WIN [WINGO 30S | {mode}] • {latest_issue[-3:]} (Result: {latest_bs}) | +{payout:.2f}\n"
-            f"💼 Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+            f" WIN [WINGO 30S | {mode}]  {latest_issue[-3:]} (Result: {latest_bs}) | +{payout:.2f}\n"
+            f" Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
         )
     else:
         state.net_pnl = round(state.net_pnl - amt, 2)
@@ -228,10 +281,10 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 state.block_index += 1
             else:
                 state.block_index = 0
-        await _broadcast(
+        await _send_bet_log(
             app,
-            f"❌ LOSS [WINGO 30S | {mode}] • {latest_issue[-3:]} (Result: {latest_bs}) | -{amt:.2f}\n"
-            f"💼 Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+            f" LOSS [WINGO 30S | {mode}]  {latest_issue[-3:]} (Result: {latest_bs}) | -{amt:.2f}\n"
+            f" Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
         )
 
 
@@ -252,7 +305,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     # Target check
     if state.target_pnl is not None and state.net_pnl >= state.target_pnl and state.auto_bet_on:
         state.auto_bet_on = False
-        await _broadcast(app, f"🎯 Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
+        await _send_bet_log(app, f" Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
 
     # 2. Predict for next issue
     side, _, _, _, _ = state.predict_side(items)
@@ -263,26 +316,28 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     blk = state.block_index + 1
     amt = state.step_amount()
 
+    # Send signal ONLY to dedicated WINGO signal channel
+    if state.signal_on:
+        await _send_signal_channel(
+            app,
+            f" SIG [WINGO 30S]  {next_issue[-3:]}  {side_word} (L{lvl} | B{blk} | {amt:,})",
+        )
+
     if not state.auto_bet_on:
-        if state.signal_on:
-            await _broadcast(
-                app,
-                f"📡 SIG [WINGO 30S] • {next_issue[-3:]} — {side_word} (L{lvl} | B{blk} | {amt:,})",
-            )
         return
 
     if lvl < state.level_min:
-        await _broadcast(
+        await _send_bet_log(
             app,
-            f"⏳ [WINGO 30S | {state.mode}] • {next_issue[-3:]} — L{lvl} ({side}) | Skip (Waiting L{state.level_min})",
+            f" [WINGO 30S | {state.mode}]  {next_issue[-3:]}  L{lvl} ({side}) | Skip (Waiting L{state.level_min})",
         )
         return
 
-    # 3. Execute bet immediately without waiting on extra balance API calls
+    # 3. Execute bet immediately
     if state.mode == "VIRTUAL":
         if state.virtual_balance < amt:
             state.auto_bet_on = False
-            await _broadcast(app, "⚠️ VIRTUAL balance insufficient. Auto-Bet stopped.")
+            await _send_bet_log(app, " VIRTUAL balance insufficient. Auto-Bet stopped.")
             return
         state.virtual_balance = round(state.virtual_balance - amt, 2)
         state.pending_bet = {
@@ -292,10 +347,10 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             "mode": "VIRTUAL",
             "level": lvl,
         }
-        await _broadcast(
+        await _send_bet_log(
             app,
-            f"🎯 BET [WINGO 30S | VIRTUAL] • {next_issue[-3:]} — {side_word} (L{lvl})\n"
-            f"💰 Amount: {amt:,} | Block {blk}",
+            f" BET [WINGO 30S | VIRTUAL]  {next_issue[-3:]}  {side_word} (L{lvl})\n"
+            f" Amount: {amt:,} | Block {blk}",
         )
         return
 
@@ -318,15 +373,15 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             "mode": "REAL",
             "level": lvl,
         }
-        await _broadcast(
+        await _send_bet_log(
             app,
-            f"🎯 BET [WINGO 30S | REAL] • {next_issue[-3:]} — {side_word} (L{lvl})\n"
-            f"💰 Amount: {amt:,} | Block {blk}",
+            f" BET [WINGO 30S | REAL]  {next_issue[-3:]}  {side_word} (L{lvl})\n"
+            f" Amount: {amt:,} | Block {blk}",
         )
     else:
-        await _broadcast(
+        await _send_bet_log(
             app,
-            f"⚠️ BET FAILED [WINGO 30S | REAL] • {next_issue[-3:]} (L{lvl}) | Error: {bet_msg}",
+            f" BET FAILED [WINGO 30S | REAL]  {next_issue[-3:]} (L{lvl}) | Error: {bet_msg}",
         )
 
 
@@ -381,10 +436,11 @@ async def _trx_poll_loop() -> None:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
-    await update.message.reply_text(
-        "🤖 WINGO 30S Bot Ready (TRX stopped for faster 30S speed).",
-        reply_markup=_main_keyboard(),
-    )
+    if update.message:
+        await update.message.reply_text(
+            " WINGO 30S Bot Ready (Signals -> Signal Channel, Bets -> Bet Bot).",
+            reply_markup=_main_keyboard(),
+        )
 
 
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -393,12 +449,15 @@ async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     state.awaiting_username = True
     state.awaiting_password = False
     state.temp_username = ""
-    await update.message.reply_text("Enter Username / Phone (Example: 959682555335):")
+    if update.message:
+        await update.message.reply_text("Enter Username / Phone (Example: 959682555335):")
 
 
 async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
+    if not update.message:
+        return
     if state.mode == "VIRTUAL":
         await update.message.reply_text(f"VIRTUAL Balance: {state.virtual_balance:,.2f}")
         return
@@ -414,35 +473,40 @@ async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
-    await update.message.reply_text(_format_info_text())
+    if update.message:
+        await update.message.reply_text(_format_info_text())
 
 
 async def cmd_real(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.mode = "REAL"
-    await update.message.reply_text("Switched to REAL mode.")
+    if update.message:
+        await update.message.reply_text("Switched to REAL mode.")
 
 
 async def cmd_virtual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.mode = "VIRTUAL"
-    await update.message.reply_text("Switched to VIRTUAL mode.")
+    if update.message:
+        await update.message.reply_text("Switched to VIRTUAL mode.")
 
 
 async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.auto_bet_on = True
-    await update.message.reply_text(f"✅ Auto-Bet STARTED ({state.mode} | WINGO 30S).")
+    if update.message:
+        await update.message.reply_text(f" Auto-Bet STARTED ({state.mode} | WINGO 30S).")
 
 
 async def cmd_autobet_off(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.auto_bet_on = False
-    await update.message.reply_text("⏹ Auto-Bet STOPPED.")
+    if update.message:
+        await update.message.reply_text(" Auto-Bet STOPPED.")
 
 
 async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -498,6 +562,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         state.chat_ids.add(query.message.chat.id)
 
     data = query.data or ""
+    if not query.message:
+        return
+
     if data == "cmd_login":
         state.awaiting_username = True
         state.awaiting_password = False
@@ -533,11 +600,10 @@ async def _health_handler(request: web.Request) -> web.Response:
 
 
 async def _run_all() -> None:
-    bot_token = (os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
-    if not bot_token:
-        raise RuntimeError("Missing BOT_TOKEN / TELEGRAM_BOT_TOKEN environment variable.")
+    if not AUTO_BET_BOT_TOKEN:
+        raise RuntimeError("Missing AUTO_BET_BOT_TOKEN / BOT_TOKEN environment variable.")
 
-    app = Application.builder().token(bot_token).build()
+    app = Application.builder().token(AUTO_BET_BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("login", cmd_login))
     app.add_handler(CommandHandler("balance", cmd_balance))
@@ -577,6 +643,11 @@ async def _run_all() -> None:
             await app.updater.stop()
         await app.stop()
         await app.shutdown()
+        if _signal_bot is not None:
+            try:
+                await _signal_bot.shutdown()
+            except Exception:
+                pass
         await state.client.close()
         await runner.cleanup()
 
