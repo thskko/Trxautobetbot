@@ -41,8 +41,9 @@ E_STOP = "\u23f9"
 
 WINGO_TYPE_ID = 30
 TRX_TYPE_ID = 13
-WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", os.getenv("POLL_INTERVAL", "1.5")))
+WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", os.getenv("POLL_INTERVAL", "1.0")))
 TRX_POLL_INTERVAL = float(os.getenv("TRX_POLL_INTERVAL", "15.0"))
+BET_DELAY_SEC = max(0.0, float(os.getenv("BET_DELAY_SEC", "3.0")))
 ENABLE_TRX_LOOP = os.getenv("ENABLE_TRX_LOOP", "0").strip().lower() in ("1", "true", "yes", "on")
 BALANCE_CACHE_TTL = float(os.getenv("BALANCE_CACHE_TTL", "45.0"))
 
@@ -523,7 +524,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         return
     state.last_seen_issue = latest_issue
 
-    # 1) Settle pending signal / bet first so level & block are up-to-date before placing next bet
+    # 1) Settle pending signal / bet first so level & block are up-to-date
     await _settle_pending_if_resolved(app, latest_issue, latest_bs)
 
     side, _, _, _, _ = state.predict_side(items)
@@ -539,6 +540,16 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         flush=True,
     )
 
+    # 2) Send signal immediately without waiting for bet delay
+    if state.signal_on and next_issue != state.last_sent_signal_issue:
+        state.last_sent_signal_issue = next_issue
+        state.pending_signal = {
+            "issue": next_issue,
+            "side": side,
+            "level": lvl,
+        }
+        await _send_signal_channel(app, f"{short_next} \u2014 {side}{lvl}")
+
     target_reached = (
         state.target_pnl is not None
         and state.net_pnl >= state.target_pnl
@@ -546,31 +557,38 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     )
     if target_reached:
         state.auto_bet_on = False
+        await _send_bet_log(app, f"{E_TARGET} Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
+        return
 
-    should_bet = (
-        state.auto_bet_on
-        and not target_reached
-        and not state.waiting_for_5_wins
-        and (state.level_min <= lvl <= state.level_max)
-    )
+    if not state.auto_bet_on or state.waiting_for_5_wins:
+        return
 
-    amt = state.step_amount_for_level(lvl) if should_bet else 0
-    insufficient_virtual = should_bet and state.mode == "VIRTUAL" and state.virtual_balance < amt
-    if insufficient_virtual:
+    if lvl < state.level_min or lvl > state.level_max:
+        await _send_bet_log(
+            app,
+            f"{E_WAIT} [WINGO 30S | {state.mode}] \u2022 {short_next} \u2014 L{lvl} ({side}) | Outside Range {state.range_label}",
+        )
+        return
+
+    amt = state.step_amount_for_level(lvl)
+    if state.mode == "VIRTUAL" and state.virtual_balance < amt:
         state.auto_bet_on = False
-        should_bet = False
+        await _send_bet_log(app, f"{E_WARN} VIRTUAL balance insufficient. Auto-Bet stopped.")
+        return
 
-    # 2) Send REAL bet IMMEDIATELY before any Telegram message sends
-    real_bet_result: Optional[Tuple[bool, Any]] = None
-    if should_bet and state.mode == "REAL":
-        real_bet_result = await state.client.place_bet(
+    # 3) Wait BET_DELAY_SEC (default 3.0s) after signal before placing bet
+    if BET_DELAY_SEC > 0:
+        print(f"[BET_DELAY] issue={next_issue} waiting {BET_DELAY_SEC:.1f}s after signal...", flush=True)
+        await asyncio.sleep(BET_DELAY_SEC)
+
+    if state.mode == "REAL":
+        ok_bet, bet_msg = await state.client.place_bet(
             type_id=WINGO_TYPE_ID,
             issue_number=next_issue,
             side=side,
             amount=amt,
             mode="REAL",
         )
-        ok_bet, bet_msg = real_bet_result
         if ok_bet:
             state.real_balance = round(max(0.0, state.real_balance - amt), 2)
             if state.cached_real_balance is not None:
@@ -582,10 +600,19 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
                 "mode": "REAL",
                 "level": lvl,
             }
-        elif "settled" in str(bet_msg).lower():
-            print(f"[BET_SKIP_SETTLED] issue={next_issue} msg={bet_msg}", flush=True)
-
-    elif should_bet and state.mode == "VIRTUAL":
+            await _send_bet_log(
+                app,
+                f"{E_TARGET} BET [WINGO 30S | REAL] \u2022 {short_next} \u2014 {side_word} (L{lvl} | Range {state.range_label})\n"
+                f"{E_MONEY} Amount: {amt:,} | Block {blk}",
+            )
+        else:
+            if "settled" in str(bet_msg).lower():
+                print(f"[BET_SKIP_SETTLED] issue={next_issue} msg={bet_msg}", flush=True)
+            await _send_bet_log(
+                app,
+                f"{E_WARN} BET FAILED [WINGO 30S | REAL] \u2022 {short_next} (L{lvl}) | Error: {bet_msg}",
+            )
+    else:
         state.virtual_balance = round(state.virtual_balance - amt, 2)
         state.pending_bet = {
             "issue": next_issue,
@@ -594,58 +621,15 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             "mode": "VIRTUAL",
             "level": lvl,
         }
-
-    # 3) Send signal channel & Telegram notifications AFTER bet request has been sent
-    if state.signal_on and next_issue != state.last_sent_signal_issue:
-        state.last_sent_signal_issue = next_issue
-        state.pending_signal = {
-            "issue": next_issue,
-            "side": side,
-            "level": lvl,
-        }
-        await _send_signal_channel(app, f"{short_next} \u2014 {side}{lvl}")
-
-    if target_reached:
-        await _send_bet_log(app, f"{E_TARGET} Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
-        return
-
-    if insufficient_virtual:
-        await _send_bet_log(app, f"{E_WARN} VIRTUAL balance insufficient. Auto-Bet stopped.")
-        return
-
-    if state.auto_bet_on and not state.waiting_for_5_wins and (lvl < state.level_min or lvl > state.level_max):
-        await _send_bet_log(
-            app,
-            f"{E_WAIT} [WINGO 30S | {state.mode}] \u2022 {short_next} \u2014 L{lvl} ({side}) | Outside Range {state.range_label}",
-        )
-        return
-
-    if not should_bet:
-        return
-
-    if state.mode == "VIRTUAL":
         await _send_bet_log(
             app,
             f"{E_TARGET} BET [WINGO 30S | VIRTUAL] \u2022 {short_next} \u2014 {side_word} (L{lvl} | Range {state.range_label})\n"
             f"{E_MONEY} Amount: {amt:,} | Block {blk}",
         )
-    elif real_bet_result is not None:
-        ok_bet, bet_msg = real_bet_result
-        if ok_bet:
-            await _send_bet_log(
-                app,
-                f"{E_TARGET} BET [WINGO 30S | REAL] \u2022 {short_next} \u2014 {side_word} (L{lvl} | Range {state.range_label})\n"
-                f"{E_MONEY} Amount: {amt:,} | Block {blk}",
-            )
-        else:
-            await _send_bet_log(
-                app,
-                f"{E_WARN} BET FAILED [WINGO 30S | REAL] \u2022 {short_next} (L{lvl}) | Error: {bet_msg}",
-            )
 
 
 async def _wingo_poll_loop(app: Application) -> None:
-    print(f"[WINGO 30S] Poll loop started (interval={WINGO_POLL_INTERVAL}s).", flush=True)
+    print(f"[WINGO 30S] Poll loop started (interval={WINGO_POLL_INTERVAL}s, bet_delay={BET_DELAY_SEC}s).", flush=True)
     while True:
         try:
             now = time.time()
