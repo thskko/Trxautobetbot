@@ -15,6 +15,24 @@ from telegram.ext import (
 
 from api_client import SixLotteryClient
 
+E_WIN = "\u2705"
+E_LOSS = "\u274c"
+E_CELEB = "\U0001f389"
+E_TARGET = "\U0001f3af"
+E_MONEY = "\U0001f4b0"
+E_WAIT = "\u23f3"
+E_WARN = "\u26a0\ufe0f"
+E_INFO = "\U0001f4ca"
+E_GAME = "\U0001f3ae"
+E_ROBOT = "\U0001f916"
+E_SIGNAL = "\U0001f4e1"
+E_CHART = "\U0001f4c8"
+E_PIN = "\U0001f4cd"
+E_CASH = "\U0001f4b5"
+E_BRICK = "\U0001f9f1"
+E_BRIEFCASE = "\U0001f4bc"
+E_STOP = "\u23f9"
+
 WINGO_TYPE_ID = 30
 TRX_TYPE_ID = 13
 WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", os.getenv("POLL_INTERVAL", "5.0")))
@@ -221,22 +239,22 @@ def _format_info_text() -> str:
     b2 = [int(x * BLOCK_MULTIPLIERS[1]) for x in BASE_STEPS]
     b3 = [int(x * BLOCK_MULTIPLIERS[2]) for x in BASE_STEPS]
 
-    b1_mark = "  (Active)" if state.block_index == 0 else ""
-    b2_mark = "  (Active)" if state.block_index == 1 else ""
-    b3_mark = "  (Active)" if state.block_index == 2 else ""
+    b1_mark = f" {E_WIN} (Active)" if state.block_index == 0 else ""
+    b2_mark = f" {E_WIN} (Active)" if state.block_index == 1 else ""
+    b3_mark = f" {E_WIN} (Active)" if state.block_index == 2 else ""
 
     tot_games = state.wins + state.losses
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
 
     return (
-        " INFO (CTW + 5D-ESN)\n"
-        f" Game: WINGO 30S |  {mode_str} |  Sig: {sig_str} | TRX:{trx_str}\n"
-        f" WR: {wr}% (ctw_fast) |  Rng: L{state.level_min}L{state.level_max}\n"
-        " Core P(B): CTWf:59% CTWd:54% ESN:79%\n"
-        f" Bal: {bal_val:,.2f} |  P/L: {state.net_pnl:+.2f} |  Tgt: {tgt_str}\n\n"
-        f" B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}{b1_mark}\n"
-        f" B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}{b2_mark}\n"
-        f" B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}{b3_mark}"
+        f"{E_INFO} INFO (CTW + 5D-ESN)\n"
+        f"{E_GAME} Game: WINGO 30S | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str} | TRX:{trx_str}\n"
+        f"{E_CHART} WR: {wr}% (ctw_fast) | {E_PIN} Rng: L{state.level_min}\u2013L{state.level_max}\n"
+        f"{E_ROBOT} Core P(B): CTWf:59% CTWd:54% ESN:79%\n"
+        f"{E_MONEY} Bal: {bal_val:,.2f} | {E_CASH} P/L: {state.net_pnl:+.2f} | {E_TARGET} Tgt: {tgt_str}\n\n"
+        f"{E_BRICK} B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}{b1_mark}\n"
+        f"{E_BRICK} B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}{b2_mark}\n"
+        f"{E_BRICK} B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}{b3_mark}"
     )
 
 
@@ -250,9 +268,9 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
         sig_lvl = int(sig_pending.get("level", 1))
         tag = f"{sig_side}{sig_lvl}"
         if sig_side == latest_bs:
-            await _send_signal_channel(app, f" WIN  {short_issue} ({tag}) ")
+            await _send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}")
         else:
-            await _send_signal_channel(app, f" LOSS  {short_issue} ({tag})")
+            await _send_signal_channel(app, f"{E_LOSS} LOSS \u2014 {short_issue} ({tag})")
 
     pending = state.pending_bet
     if not pending:
@@ -281,8 +299,8 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
         state.block_index = 0
         await _send_bet_log(
             app,
-            f" WIN [WINGO 30S | {mode}]  {short_issue} (Result: {latest_bs}) | +{payout:.2f}\n"
-            f" Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+            f"{E_WIN} WIN [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | +{payout:.2f}\n"
+            f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
         )
     else:
         state.net_pnl = round(state.net_pnl - amt, 2)
@@ -297,8 +315,8 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 state.block_index = 0
         await _send_bet_log(
             app,
-            f" LOSS [WINGO 30S | {mode}]  {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
-            f" Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+            f"{E_LOSS} LOSS [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
+            f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
         )
 
 
@@ -317,7 +335,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
 
     if state.target_pnl is not None and state.net_pnl >= state.target_pnl and state.auto_bet_on:
         state.auto_bet_on = False
-        await _send_bet_log(app, f" Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
+        await _send_bet_log(app, f"{E_TARGET} Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
 
     side, _, _, _, _ = state.predict_side(items)
     side_word = "BIG" if side == "B" else "SMALL"
@@ -330,7 +348,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
 
     # Signal channel without fire emoji: 291  B1
     if state.signal_on:
-        await _send_signal_channel(app, f"{short_next}  {side}{lvl}")
+        await _send_signal_channel(app, f"{short_next} \u2014 {side}{lvl}")
         state.pending_signal = {
             "issue": next_issue,
             "side": side,
@@ -343,14 +361,14 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if lvl < state.level_min:
         await _send_bet_log(
             app,
-            f" [WINGO 30S | {state.mode}]  {short_next}  L{lvl} ({side}) | Skip (Waiting L{state.level_min})",
+            f"{E_WAIT} [WINGO 30S | {state.mode}] \u2022 {short_next} \u2014 L{lvl} ({side}) | Skip (Waiting L{state.level_min})",
         )
         return
 
     if state.mode == "VIRTUAL":
         if state.virtual_balance < amt:
             state.auto_bet_on = False
-            await _send_bet_log(app, " VIRTUAL balance insufficient. Auto-Bet stopped.")
+            await _send_bet_log(app, f"{E_WARN} VIRTUAL balance insufficient. Auto-Bet stopped.")
             return
         state.virtual_balance = round(state.virtual_balance - amt, 2)
         state.pending_bet = {
@@ -362,8 +380,8 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         }
         await _send_bet_log(
             app,
-            f" BET [WINGO 30S | VIRTUAL]  {short_next}  {side_word} (L{lvl})\n"
-            f" Amount: {amt:,} | Block {blk}",
+            f"{E_TARGET} BET [WINGO 30S | VIRTUAL] \u2022 {short_next} \u2014 {side_word} (L{lvl})\n"
+            f"{E_MONEY} Amount: {amt:,} | Block {blk}",
         )
         return
 
@@ -387,13 +405,13 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         }
         await _send_bet_log(
             app,
-            f" BET [WINGO 30S | REAL]  {short_next}  {side_word} (L{lvl})\n"
-            f" Amount: {amt:,} | Block {blk}",
+            f"{E_TARGET} BET [WINGO 30S | REAL] \u2022 {short_next} \u2014 {side_word} (L{lvl})\n"
+            f"{E_MONEY} Amount: {amt:,} | Block {blk}",
         )
     else:
         await _send_bet_log(
             app,
-            f" BET FAILED [WINGO 30S | REAL]  {short_next} (L{lvl}) | Error: {bet_msg}",
+            f"{E_WARN} BET FAILED [WINGO 30S | REAL] \u2022 {short_next} (L{lvl}) | Error: {bet_msg}",
         )
 
 
@@ -450,7 +468,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         state.chat_ids.add(update.effective_chat.id)
     if update.message:
         await update.message.reply_text(
-            " WINGO 30S Bot Ready (Signals -> Signal Channel, Bets -> Bet Bot).",
+            f"{E_ROBOT} WINGO 30S Bot Ready (Signals -> Signal Channel, Bets -> Bet Bot).",
             reply_markup=_main_keyboard(),
         )
 
@@ -510,7 +528,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         state.chat_ids.add(update.effective_chat.id)
     state.auto_bet_on = True
     if update.message:
-        await update.message.reply_text(f" Auto-Bet STARTED ({state.mode} | WINGO 30S).")
+        await update.message.reply_text(f"{E_WIN} Auto-Bet STARTED ({state.mode} | WINGO 30S).")
 
 
 async def cmd_autobet_off(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -518,7 +536,7 @@ async def cmd_autobet_off(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.chat_ids.add(update.effective_chat.id)
     state.auto_bet_on = False
     if update.message:
-        await update.message.reply_text(" Auto-Bet STOPPED.")
+        await update.message.reply_text(f"{E_STOP} Auto-Bet STOPPED.")
 
 
 async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
