@@ -46,15 +46,19 @@ TRX_POLL_INTERVAL = float(os.getenv("TRX_POLL_INTERVAL", "15.0"))
 ENABLE_TRX_LOOP = os.getenv("ENABLE_TRX_LOOP", "0").strip().lower() in ("1", "true", "yes", "on")
 BALANCE_CACHE_TTL = float(os.getenv("BALANCE_CACHE_TTL", "45.0"))
 
-BASE_STEPS = [100, 200, 500]
-BLOCK_MULTIPLIERS = [1, 2, 4]
-RANGE_OPTIONS: Dict[str, int] = {
-    "1-3": 1,
-    "2-4": 2,
-    "3-5": 3,
-    "4-6": 4,
-    "5-7": 5,
+DEFAULT_BLOCK_STEPS: List[List[int]] = [
+    [100, 200, 400],
+    [200, 400, 800],
+    [400, 800, 1600],
+]
+RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
+    "1-3": (1, 3),
+    "2-4": (2, 4),
+    "3-5": (3, 5),
+    "4-6": (4, 6),
+    "5-7": (5, 7),
 }
+REQUIRED_WINS_TO_ADVANCE_OR_RESET = 5
 
 
 def _parse_int_id(val: Optional[str]) -> Optional[int]:
@@ -89,6 +93,34 @@ WINGO_SIGNAL_CHANNEL_ID = (
 )
 
 
+def _compute_block_steps_from_balance(balance: float) -> List[List[int]]:
+    """
+    Split balance (in multiples of 100) into 3 blocks (1:2:4) and 3 levels each (1:2:4)
+    in exact multiples of 100 while using as much of the balance as cleanly possible.
+    """
+    if balance < 300:
+        return [row[:] for row in DEFAULT_BLOCK_STEPS]
+
+    total_units = int(balance // 100)
+    # Keep a small safety buffer (1 unit if >= 10 units)
+    usable_units = max(7, total_units - (1 if total_units >= 10 else 0))
+
+    # Each block's 3 levels use ratio 1:2:4 (sum = 7).
+    # Across 3 blocks in ratio 1:2:4 (sum = 7), total step-base weight = 7 * 7 = 49.
+    # For clean multiples of 100 where L1:L2:L3 = 1:2:4 inside every block,
+    # each block's base step-1 unit is bw * k, and levels are [1x, 2x, 4x] * 100.
+    k = max(1, usable_units // 49)
+
+    block_weights = [1, 2, 4]
+    step_mults = [1, 2, 4]
+    result: List[List[int]] = []
+    for bw in block_weights:
+        base_unit = bw * k
+        row = [max(100, int(base_unit * m * 100)) for m in step_mults]
+        result.append(row)
+    return result
+
+
 class BotState:
     def __init__(self) -> None:
         self.client = SixLotteryClient()
@@ -105,14 +137,25 @@ class BotState:
         self.real_balance: float = 0.0
         self.cached_real_balance: Optional[float] = None
         self.cached_real_balance_at: float = 0.0
+        self.last_rebalance_balance: float = 10_000_000.0
 
         self.net_pnl: float = 0.0
         self.target_pnl: Optional[float] = None
 
-        self.range_label: str = "1-3"
-        self.level_min: int = 1
-        self.current_level: int = 1  # 1, 2, 3, 4, 5, 6, 7, 8, 9... until WIN
-        self.block_index: int = 0  # 0..2 -> B1..B3
+        self.range_label: str = "2-4"
+        self.level_min: int = 2
+        self.level_max: int = 4
+        self.current_level: int = 1  # Signal bot level: 1, 2, 3, 4, 5... until signal WIN
+        self.block_index: int = 0  # 0 -> B1, 1 -> B2, 2 -> B3
+        self.block_steps: List[List[int]] = [row[:] for row in DEFAULT_BLOCK_STEPS]
+
+        # When max level in range is lost, pause betting and wait for 5 signal wins
+        self.waiting_for_5_wins: bool = False
+        self.signal_win_streak: int = 0
+        self.pending_block_target_after_5_wins: int = 1  # 1 -> B2, 2 -> B3
+
+        # Track wins inside B2 / B3 to return to B1 after 5 wins
+        self.block_wins_count: int = 0
 
         self.last_seen_issue: str = ""
         self.last_sent_signal_issue: str = ""
@@ -129,10 +172,27 @@ class BotState:
         self.rate_limit_until: float = 0.0
         self.last_poll_at: float = 0.0
 
-    def step_amount(self) -> int:
-        idx = max(0, min(len(BASE_STEPS) - 1, self.current_level - 1))
-        b_mult = BLOCK_MULTIPLIERS[max(0, min(len(BLOCK_MULTIPLIERS) - 1, self.block_index))]
-        return int(BASE_STEPS[idx] * b_mult)
+    def active_balance(self) -> float:
+        return self.real_balance if self.mode == "REAL" else self.virtual_balance
+
+    def set_active_balance(self, new_bal: float) -> None:
+        if self.mode == "REAL":
+            self.real_balance = round(max(0.0, new_bal), 2)
+            if self.cached_real_balance is not None:
+                self.cached_real_balance = self.real_balance
+        else:
+            self.virtual_balance = round(max(0.0, new_bal), 2)
+
+    def step_amount_for_level(self, lvl: int) -> int:
+        b_idx = max(0, min(len(self.block_steps) - 1, self.block_index))
+        steps = self.block_steps[b_idx]
+        # Map signal level into the 3 levels of the active block (1:2:4), scaling up if > 3
+        rel_idx = max(0, lvl - self.level_min)
+        base_idx = min(len(steps) - 1, rel_idx)
+        extra_mult = 1
+        if rel_idx >= len(steps):
+            extra_mult = 2 ** (rel_idx - (len(steps) - 1))
+        return int(steps[base_idx] * extra_mult)
 
     def predict_side(self, items: List[Dict[str, Any]]) -> Tuple[str, int, int, int, int]:
         bs_list = [str(x.get("bs", "")).upper() for x in items if str(x.get("bs", "")).upper() in ("B", "S")]
@@ -282,17 +342,63 @@ async def _fetch_real_balance_cached(force: bool = False) -> Tuple[bool, float, 
     return False, 0.0, err
 
 
+def _apply_rebalance_for_balance(bal: float) -> str:
+    state.block_steps = _compute_block_steps_from_balance(bal)
+    state.last_rebalance_balance = bal
+    b1, b2, b3 = state.block_steps
+    return (
+        f"Bal: {bal:,.2f} (10% Next: {bal * 1.10:,.2f})\n"
+        f"B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}\n"
+        f"B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}\n"
+        f"B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}"
+    )
+
+
+async def _perform_rebalance(reset_block: bool = True) -> Tuple[bool, str]:
+    if state.mode == "REAL":
+        ok, bal, note = await _fetch_real_balance_cached(force=True)
+        if not ok:
+            return False, f"REAL balance fetch failed: {note}"
+    else:
+        bal = state.virtual_balance
+
+    if reset_block:
+        state.block_index = 0
+        state.current_level = 1
+        state.waiting_for_5_wins = False
+        state.signal_win_streak = 0
+        state.block_wins_count = 0
+
+    details = _apply_rebalance_for_balance(bal)
+    return True, f"Rebalanced ({state.mode}) -> B{state.block_index + 1} / L{state.current_level}\n{details}"
+
+
+async def _check_auto_rebalance_10pct(app: Application) -> None:
+    if state.waiting_for_5_wins:
+        return
+    bal = state.active_balance()
+    if state.last_rebalance_balance <= 0:
+        state.last_rebalance_balance = bal
+        return
+    if bal >= state.last_rebalance_balance * 1.10:
+        old_bal = state.last_rebalance_balance
+        details = _apply_rebalance_for_balance(bal)
+        state.block_index = 0
+        state.block_wins_count = 0
+        await _send_bet_log(
+            app,
+            f"{E_CHART} Auto-Rebalance (+10% reached: {old_bal:,.2f} -> {bal:,.2f}) -> B1\n{details}",
+        )
+
+
 def _format_info_text() -> str:
     mode_str = f"{state.mode} ({'RUN' if state.auto_bet_on else 'STOP'})"
     sig_str = f"ON ({int(WINGO_POLL_INTERVAL)}s)" if state.signal_on else "OFF"
     trx_str = "ON" if ENABLE_TRX_LOOP else "OFF"
-    bal_val = state.real_balance if state.mode == "REAL" else state.virtual_balance
+    bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_pnl is None else f"{state.target_pnl:+.2f}"
 
-    b1 = [int(x * BLOCK_MULTIPLIERS[0]) for x in BASE_STEPS]
-    b2 = [int(x * BLOCK_MULTIPLIERS[1]) for x in BASE_STEPS]
-    b3 = [int(x * BLOCK_MULTIPLIERS[2]) for x in BASE_STEPS]
-
+    b1, b2, b3 = state.block_steps
     b1_mark = f" {E_WIN} (Active)" if state.block_index == 0 else ""
     b2_mark = f" {E_WIN} (Active)" if state.block_index == 1 else ""
     b3_mark = f" {E_WIN} (Active)" if state.block_index == 2 else ""
@@ -300,11 +406,18 @@ def _format_info_text() -> str:
     tot_games = state.wins + state.losses
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
 
+    if state.waiting_for_5_wins:
+        status_line = f"{E_WAIT} Wait 5 Sig Wins: {state.signal_win_streak}/5 -> Next B{state.pending_block_target_after_5_wins + 1}\n"
+    elif state.block_index > 0:
+        status_line = f"{E_PIN} B{state.block_index + 1} Wins to B1: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
+    else:
+        status_line = ""
+
     return (
         f"{E_INFO} INFO (CTW + 5D-ESN)\n"
         f"{E_GAME} Game: WINGO 30S | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str} | TRX:{trx_str}\n"
-        f"{E_CHART} WR: {wr}% (ctw_fast) | {E_PIN} Cur: L{state.current_level} | Range: {state.range_label}\n"
-        f"{E_ROBOT} Core P(B): CTWf:59% CTWd:54% ESN:79%\n"
+        f"{E_CHART} WR: {wr}% | {E_PIN} L{state.current_level} | Range: {state.range_label} | B{state.block_index + 1}\n"
+        f"{status_line}"
         f"{E_MONEY} Bal: {bal_val:,.2f} | {E_CASH} P/L: {state.net_pnl:+.2f} | {E_TARGET} Tgt: {tgt_str}\n\n"
         f"{E_BRICK} B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}{b1_mark}\n"
         f"{E_BRICK} B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}{b2_mark}\n"
@@ -316,6 +429,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
     short_issue = latest_issue[-3:]
 
     sig_pending = state.pending_signal
+    sig_won: Optional[bool] = None
     if sig_pending:
         p_issue = str(sig_pending.get("issue", ""))
         p_short = p_issue[-3:] if p_issue else ""
@@ -324,50 +438,91 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             sig_side = str(sig_pending.get("side", "B")).upper()
             sig_lvl = int(sig_pending.get("level", 1))
             tag = f"{sig_side}{sig_lvl}"
-            if sig_side == latest_bs:
+            sig_won = (sig_side == latest_bs)
+
+            if sig_won:
                 await _send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}")
                 state.current_level = 1
-                state.block_index = 0
+
+                if state.waiting_for_5_wins:
+                    state.signal_win_streak += 1
+                    if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+                        target_b = min(2, state.pending_block_target_after_5_wins)
+                        state.block_index = target_b
+                        state.waiting_for_5_wins = False
+                        state.signal_win_streak = 0
+                        state.block_wins_count = 0
+                        await _send_bet_log(
+                            app,
+                            f"{E_WIN} 5 Signal Wins reached! Advancing to B{state.block_index + 1} (Range {state.range_label}).",
+                        )
+                    else:
+                        await _send_bet_log(
+                            app,
+                            f"{E_WAIT} Signal Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for B{state.pending_block_target_after_5_wins + 1}).",
+                        )
             else:
-                state.current_level = max(1, sig_lvl + 1)
+                next_lvl = max(1, sig_lvl + 1)
+                state.current_level = next_lvl
+                if not state.waiting_for_5_wins and sig_lvl >= state.level_max:
+                    state.waiting_for_5_wins = True
+                    state.signal_win_streak = 0
+                    state.pending_block_target_after_5_wins = min(2, state.block_index + 1)
+                    await _send_bet_log(
+                        app,
+                        f"{E_WARN} Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1}. "
+                        f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} signal wins -> B{state.pending_block_target_after_5_wins + 1}.",
+                    )
 
     pending = state.pending_bet
-    if not pending:
-        return
-    p_bet_issue = str(pending.get("issue", ""))
-    p_bet_short = p_bet_issue[-3:] if p_bet_issue else ""
-    if p_bet_issue != latest_issue and not (p_bet_short and p_bet_short == short_issue):
-        return
+    if pending:
+        p_bet_issue = str(pending.get("issue", ""))
+        p_bet_short = p_bet_issue[-3:] if p_bet_issue else ""
+        if p_bet_issue == latest_issue or (p_bet_short and p_bet_short == short_issue):
+            state.pending_bet = None
+            side = str(pending["side"]).upper()
+            amt = float(pending["amount"])
+            mode = pending["mode"]
+            won = (side == latest_bs)
 
-    state.pending_bet = None
-    side = str(pending["side"]).upper()
-    amt = float(pending["amount"])
-    mode = pending["mode"]
-    won = (side == latest_bs)
+            if won:
+                payout = round(amt * 0.96, 2)
+                state.net_pnl = round(state.net_pnl + payout, 2)
+                state.wins += 1
+                if mode == "VIRTUAL":
+                    state.virtual_balance = round(state.virtual_balance + amt + payout, 2)
+                else:
+                    state.real_balance = round(state.real_balance + amt + payout, 2)
+                    if state.cached_real_balance is not None:
+                        state.cached_real_balance = state.real_balance
 
-    if won:
-        payout = round(amt * 0.96, 2)
-        state.net_pnl = round(state.net_pnl + payout, 2)
-        state.wins += 1
-        if mode == "VIRTUAL":
-            state.virtual_balance = round(state.virtual_balance + amt + payout, 2)
-        else:
-            state.real_balance = round(state.real_balance + amt + payout, 2)
-            if state.cached_real_balance is not None:
-                state.cached_real_balance = state.real_balance
-        await _send_bet_log(
-            app,
-            f"{E_WIN} WIN [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | +{payout:.2f}\n"
-            f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
-        )
-    else:
-        state.net_pnl = round(state.net_pnl - amt, 2)
-        state.losses += 1
-        await _send_bet_log(
-            app,
-            f"{E_LOSS} LOSS [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
-            f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
-        )
+                extra_note = ""
+                if state.block_index > 0:
+                    state.block_wins_count += 1
+                    if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+                        prev_b = state.block_index + 1
+                        state.block_index = 0
+                        state.block_wins_count = 0
+                        extra_note = f"\n{E_WIN} 5 Wins on B{prev_b} completed -> Returned to B1!"
+                    else:
+                        extra_note = f"\n{E_PIN} B{state.block_index + 1} Win progress: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}"
+
+                await _send_bet_log(
+                    app,
+                    f"{E_WIN} WIN [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | +{payout:.2f}\n"
+                    f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{extra_note}",
+                )
+            else:
+                state.net_pnl = round(state.net_pnl - amt, 2)
+                state.losses += 1
+                await _send_bet_log(
+                    app,
+                    f"{E_LOSS} LOSS [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
+                    f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+                )
+
+    if sig_won is True:
+        await _check_auto_rebalance_10pct(app)
 
 
 async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> None:
@@ -394,7 +549,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
 
     lvl = state.current_level
     blk = state.block_index + 1
-    amt = state.step_amount()
 
     if state.signal_on and next_issue != state.last_sent_signal_issue:
         state.last_sent_signal_issue = next_issue
@@ -408,12 +562,17 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if not state.auto_bet_on:
         return
 
-    if lvl < state.level_min:
+    if state.waiting_for_5_wins:
+        return
+
+    if lvl < state.level_min or lvl > state.level_max:
         await _send_bet_log(
             app,
-            f"{E_WAIT} [WINGO 30S | {state.mode}] \u2022 {short_next} \u2014 L{lvl} ({side}) | Skip (Waiting L{state.level_min})",
+            f"{E_WAIT} [WINGO 30S | {state.mode}] \u2022 {short_next} \u2014 L{lvl} ({side}) | Outside Range {state.range_label}",
         )
         return
+
+    amt = state.step_amount_for_level(lvl)
 
     if state.mode == "VIRTUAL":
         if state.virtual_balance < amt:
@@ -430,7 +589,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         }
         await _send_bet_log(
             app,
-            f"{E_TARGET} BET [WINGO 30S | VIRTUAL] \u2022 {short_next} \u2014 {side_word} (L{lvl})\n"
+            f"{E_TARGET} BET [WINGO 30S | VIRTUAL] \u2022 {short_next} \u2014 {side_word} (L{lvl} | Range {state.range_label})\n"
             f"{E_MONEY} Amount: {amt:,} | Block {blk}",
         )
         return
@@ -455,7 +614,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         }
         await _send_bet_log(
             app,
-            f"{E_TARGET} BET [WINGO 30S | REAL] \u2022 {short_next} \u2014 {side_word} (L{lvl})\n"
+            f"{E_TARGET} BET [WINGO 30S | REAL] \u2022 {short_next} \u2014 {side_word} (L{lvl} | Range {state.range_label})\n"
             f"{E_MONEY} Amount: {amt:,} | Block {blk}",
         )
     else:
@@ -595,7 +754,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     state.auto_bet_on = True
     if update.message:
         await update.message.reply_text(
-            f"{E_WIN} Auto-Bet STARTED ({state.mode} | WINGO 30S).",
+            f"{E_WIN} Auto-Bet STARTED ({state.mode} | Range {state.range_label} | B{state.block_index + 1}).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -654,11 +813,15 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=_reply_keyboard(),
         )
     elif raw in RANGE_OPTIONS:
+        l_min, l_max = RANGE_OPTIONS[raw]
         state.range_label = raw
-        state.level_min = RANGE_OPTIONS[raw]
+        state.level_min = l_min
+        state.level_max = l_max
+        state.waiting_for_5_wins = False
+        state.signal_win_streak = 0
         _close_submenus()
         await update.message.reply_text(
-            f"Range updated: {state.range_label} (Start at L{state.level_min}, then 1,2,3... until WIN)",
+            f"Range updated: {state.range_label} (Bet on L{l_min}-L{l_max}; >L{l_max} waits 5 wins -> next Block)",
             reply_markup=_reply_keyboard(),
         )
     elif low == "back":
@@ -679,15 +842,19 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif low in ("stop", "autobet off"):
         await cmd_autobet_off(update, context)
     elif low == "rebalance":
-        state.block_index = 0
-        state.current_level = 1
-        await update.message.reply_text("Rebalanced to B1 / L1.", reply_markup=_reply_keyboard())
+        _, msg = await _perform_rebalance(reset_block=True)
+        await update.message.reply_text(msg, reply_markup=_reply_keyboard())
     elif low == "reset":
         state.current_level = 1
         state.block_index = 0
+        state.block_steps = [row[:] for row in DEFAULT_BLOCK_STEPS]
+        state.waiting_for_5_wins = False
+        state.signal_win_streak = 0
+        state.block_wins_count = 0
         state.net_pnl = 0.0
         state.wins = 0
         state.losses = 0
+        state.last_rebalance_balance = state.active_balance()
         await update.message.reply_text("State reset.", reply_markup=_reply_keyboard())
     elif low.startswith("target"):
         state.target_pnl = None if state.target_pnl is not None else 1000.0
