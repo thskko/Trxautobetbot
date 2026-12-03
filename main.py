@@ -3,7 +3,13 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from aiohttp import web
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    Bot,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -85,6 +91,7 @@ class BotState:
         self.signal_on: bool = True
         self.auto_bet_on: bool = False
         self.mode: str = "VIRTUAL"  # "VIRTUAL" or "REAL"
+        self.mode_menu_open: bool = False
 
         self.virtual_balance: float = 10_000_000.0
         self.real_balance: float = 0.0
@@ -153,6 +160,33 @@ def _get_signal_bot(app: Application) -> Bot:
             _signal_bot = Bot(token=WINGO_SIGNAL_BOT_TOKEN)
         return _signal_bot
     return app.bot
+
+
+def _reply_keyboard() -> ReplyKeyboardMarkup:
+    if state.mode_menu_open:
+        return ReplyKeyboardMarkup(
+            [
+                ["REAL", "VIRTUAL"],
+                ["Back"],
+            ],
+            resize_keyboard=True,
+        )
+
+    trx_btn = "TRX [Active]" if ENABLE_TRX_LOOP else "TRX"
+    wingo_btn = "WINGO [Active]" if state.active_game == "WINGO" else "WINGO"
+    tgt_btn = "Target: OFF" if state.target_pnl is None else f"Target: {state.target_pnl:+.0f}"
+    return ReplyKeyboardMarkup(
+        [
+            [trx_btn, wingo_btn],
+            ["Login", "Balance"],
+            ["Start", "Stop"],
+            ["Mode"],
+            [f"Range ({state.level_min}-4)", tgt_btn],
+            ["Rebalance", "Reset"],
+            ["Info"],
+        ],
+        resize_keyboard=True,
+    )
 
 
 def _main_keyboard() -> InlineKeyboardMarkup:
@@ -275,7 +309,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 state.current_level = 1
                 state.block_index = 0
             else:
-                # Advance level 1 -> 2 -> 3 -> 4 -> 5 -> 6 -> 7 -> 8 -> 9 ... until WIN
                 state.current_level = max(1, sig_lvl + 1)
 
     pending = state.pending_bet
@@ -463,21 +496,26 @@ async def _trx_poll_loop() -> None:
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
+    state.mode_menu_open = False
     if update.message:
         await update.message.reply_text(
             f"{E_ROBOT} WINGO 30S Bot Ready (Signals -> Signal Channel, Bets -> Bet Bot).",
-            reply_markup=_main_keyboard(),
+            reply_markup=_reply_keyboard(),
         )
 
 
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
+    state.mode_menu_open = False
     state.awaiting_username = True
     state.awaiting_password = False
     state.temp_username = ""
     if update.message:
-        await update.message.reply_text("Enter Username / Phone (Example: 959682555335):")
+        await update.message.reply_text(
+            "Enter Username / Phone (Example: 959682555335):",
+            reply_markup=_reply_keyboard(),
+        )
 
 
 async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -486,38 +524,49 @@ async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not update.message:
         return
     if state.mode == "VIRTUAL":
-        await update.message.reply_text(f"VIRTUAL Balance: {state.virtual_balance:,.2f}")
+        await update.message.reply_text(
+            f"VIRTUAL Balance: {state.virtual_balance:,.2f}",
+            reply_markup=_reply_keyboard(),
+        )
         return
 
     ok, bal, note = await _fetch_real_balance_cached(force=False)
     if ok:
         suffix = f" ({note})" if note else ""
-        await update.message.reply_text(f"REAL Balance: {bal:,.2f}{suffix}")
+        await update.message.reply_text(
+            f"REAL Balance: {bal:,.2f}{suffix}",
+            reply_markup=_reply_keyboard(),
+        )
     else:
-        await update.message.reply_text(f"Balance error: {note}")
+        await update.message.reply_text(
+            f"Balance error: {note}",
+            reply_markup=_reply_keyboard(),
+        )
 
 
 async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     if update.message:
-        await update.message.reply_text(_format_info_text())
+        await update.message.reply_text(_format_info_text(), reply_markup=_reply_keyboard())
 
 
 async def cmd_real(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.mode = "REAL"
+    state.mode_menu_open = False
     if update.message:
-        await update.message.reply_text("Switched to REAL mode.")
+        await update.message.reply_text("Switched to REAL mode.", reply_markup=_reply_keyboard())
 
 
 async def cmd_virtual(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.mode = "VIRTUAL"
+    state.mode_menu_open = False
     if update.message:
-        await update.message.reply_text("Switched to VIRTUAL mode.")
+        await update.message.reply_text("Switched to VIRTUAL mode.", reply_markup=_reply_keyboard())
 
 
 async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -525,7 +574,10 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         state.chat_ids.add(update.effective_chat.id)
     state.auto_bet_on = True
     if update.message:
-        await update.message.reply_text(f"{E_WIN} Auto-Bet STARTED ({state.mode} | WINGO 30S).")
+        await update.message.reply_text(
+            f"{E_WIN} Auto-Bet STARTED ({state.mode} | WINGO 30S).",
+            reply_markup=_reply_keyboard(),
+        )
 
 
 async def cmd_autobet_off(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -533,7 +585,7 @@ async def cmd_autobet_off(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.chat_ids.add(update.effective_chat.id)
     state.auto_bet_on = False
     if update.message:
-        await update.message.reply_text(f"{E_STOP} Auto-Bet STOPPED.")
+        await update.message.reply_text(f"{E_STOP} Auto-Bet STOPPED.", reply_markup=_reply_keyboard())
 
 
 async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -549,7 +601,10 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.temp_username = raw
         state.awaiting_username = False
         state.awaiting_password = True
-        await update.message.reply_text(f"Username: {raw}\nPlease enter your Password:")
+        await update.message.reply_text(
+            f"Username: {raw}\nPlease enter your Password:",
+            reply_markup=_reply_keyboard(),
+        )
         return
 
     if state.awaiting_password:
@@ -559,12 +614,21 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.temp_username = ""
         ok, msg = await state.client.login(uname, pwd)
         if ok:
-            await update.message.reply_text(f"Login successful ({uname}).")
+            await update.message.reply_text(f"Login successful ({uname}).", reply_markup=_reply_keyboard())
         else:
-            await update.message.reply_text(f"Login failed: {msg}")
+            await update.message.reply_text(f"Login failed: {msg}", reply_markup=_reply_keyboard())
         return
 
-    if low == "login":
+    if low == "mode":
+        state.mode_menu_open = True
+        await update.message.reply_text(
+            f"Select Mode (Current: {state.mode}):",
+            reply_markup=_reply_keyboard(),
+        )
+    elif low == "back":
+        state.mode_menu_open = False
+        await update.message.reply_text("Main menu:", reply_markup=_reply_keyboard())
+    elif low == "login":
         await cmd_login(update, context)
     elif low == "balance":
         await cmd_balance(update, context)
@@ -578,6 +642,32 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await cmd_autobet_on(update, context)
     elif low in ("stop", "autobet off"):
         await cmd_autobet_off(update, context)
+    elif low.startswith("range"):
+        state.level_min = 3 if state.level_min == 2 else 2
+        await update.message.reply_text(
+            f"Range updated: L{state.level_min}-L4",
+            reply_markup=_reply_keyboard(),
+        )
+    elif low == "rebalance":
+        state.block_index = 0
+        state.current_level = 1
+        await update.message.reply_text("Rebalanced to B1 / L1.", reply_markup=_reply_keyboard())
+    elif low == "reset":
+        state.current_level = 1
+        state.block_index = 0
+        state.net_pnl = 0.0
+        state.wins = 0
+        state.losses = 0
+        await update.message.reply_text("State reset.", reply_markup=_reply_keyboard())
+    elif low.startswith("target"):
+        state.target_pnl = None if state.target_pnl is not None else 1000.0
+        tgt_txt = "OFF" if state.target_pnl is None else f"{state.target_pnl:+.0f}"
+        await update.message.reply_text(f"Target: {tgt_txt}", reply_markup=_reply_keyboard())
+    elif low.startswith("wingo"):
+        state.active_game = "WINGO"
+        await update.message.reply_text("Active game: WINGO 30S", reply_markup=_reply_keyboard())
+    elif low.startswith("trx"):
+        await update.message.reply_text("TRX is disabled.", reply_markup=_reply_keyboard())
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -611,10 +701,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.message.reply_text(_format_info_text())
     elif data == "cmd_toggle_mode":
         state.mode = "REAL" if state.mode == "VIRTUAL" else "VIRTUAL"
-        await query.message.reply_text(f"Switched to {state.mode} mode.")
+        await query.message.reply_text(f"Switched to {state.mode} mode.", reply_markup=_reply_keyboard())
     elif data == "cmd_toggle_autobet":
         state.auto_bet_on = not state.auto_bet_on
-        await query.message.reply_text(f"Auto-Bet: {'RUN' if state.auto_bet_on else 'STOP'}")
+        await query.message.reply_text(
+            f"Auto-Bet: {'RUN' if state.auto_bet_on else 'STOP'}",
+            reply_markup=_reply_keyboard(),
+        )
     elif data == "cmd_toggle_signal":
         state.signal_on = not state.signal_on
         await query.message.reply_text(f"Signal: {'ON' if state.signal_on else 'OFF'}")
