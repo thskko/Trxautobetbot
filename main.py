@@ -100,6 +100,7 @@ class BotState:
         self.block_index: int = 0  # 0..2 -> B1..B3
 
         self.last_seen_issue: str = ""
+        self.last_sent_signal_issue: str = ""
         self.pending_bet: Optional[Dict[str, Any]] = None
         self.pending_signal: Optional[Dict[str, Any]] = None
         self.wins: int = 0
@@ -262,35 +263,38 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
     short_issue = latest_issue[-3:]
 
     sig_pending = state.pending_signal
-    if sig_pending and str(sig_pending.get("issue")) == str(latest_issue):
-        state.pending_signal = None
-        sig_side = str(sig_pending.get("side", "B"))
-        sig_lvl = int(sig_pending.get("level", 1))
-        tag = f"{sig_side}{sig_lvl}"
-        if sig_side == latest_bs:
-            # Signal channel sends WIN celebration only; on LOSS no loss message is sent to channel
-            await _send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}")
-            state.current_level = 1
-            state.block_index = 0
-        else:
-            # Advance level on loss so next signal moves B1 -> B2 -> B3 -> B4
-            if sig_lvl < state.level_max:
-                state.current_level = sig_lvl + 1
-            else:
+    if sig_pending:
+        p_issue = str(sig_pending.get("issue", ""))
+        p_short = p_issue[-3:] if p_issue else ""
+        if p_issue == latest_issue or (p_short and p_short == short_issue):
+            state.pending_signal = None
+            sig_side = str(sig_pending.get("side", "B")).upper()
+            sig_lvl = int(sig_pending.get("level", 1))
+            tag = f"{sig_side}{sig_lvl}"
+            if sig_side == latest_bs:
+                await _send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}")
                 state.current_level = 1
-                if state.block_index < len(BLOCK_MULTIPLIERS) - 1:
-                    state.block_index += 1
+                state.block_index = 0
+            else:
+                if sig_lvl < state.level_max:
+                    state.current_level = sig_lvl + 1
                 else:
-                    state.block_index = 0
+                    state.current_level = 1
+                    if state.block_index < len(BLOCK_MULTIPLIERS) - 1:
+                        state.block_index += 1
+                    else:
+                        state.block_index = 0
 
     pending = state.pending_bet
     if not pending:
         return
-    if str(pending.get("issue")) != str(latest_issue):
+    p_bet_issue = str(pending.get("issue", ""))
+    p_bet_short = p_bet_issue[-3:] if p_bet_issue else ""
+    if p_bet_issue != latest_issue and not (p_bet_short and p_bet_short == short_issue):
         return
 
     state.pending_bet = None
-    side = pending["side"]
+    side = str(pending["side"]).upper()
     amt = float(pending["amount"])
     mode = pending["mode"]
     won = (side == latest_bs)
@@ -325,7 +329,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         return
     latest = items[0]
     latest_issue = str(latest["issue"])
-    latest_bs = str(latest["bs"])
+    latest_bs = str(latest["bs"]).upper()
 
     if latest_issue == state.last_seen_issue:
         return
@@ -346,8 +350,8 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     blk = state.block_index + 1
     amt = state.step_amount()
 
-    # Signal channel format: 291  B1 (no fire emoji, no loss message in channel)
-    if state.signal_on:
+    if state.signal_on and next_issue != state.last_sent_signal_issue:
+        state.last_sent_signal_issue = next_issue
         await _send_signal_channel(app, f"{short_next} \u2014 {side}{lvl}")
         state.pending_signal = {
             "issue": next_issue,
