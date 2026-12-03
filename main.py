@@ -279,11 +279,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 if sig_lvl < state.level_max:
                     state.current_level = sig_lvl + 1
                 else:
-                    state.current_level = 1
-                    if state.block_index < len(BLOCK_MULTIPLIERS) - 1:
-                        state.block_index += 1
-                    else:
-                        state.block_index = 0
+                    state.current_level = state.level_max
 
     pending = state.pending_bet
     if not pending:
