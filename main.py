@@ -41,7 +41,7 @@ WINGO_SIGNAL_BOT_TOKEN = (
     or "9233100136:AAHnGosz2h-liWeWUW1GI2F79KrsWMIfYX8"
 ).strip()
 WINGO_SIGNAL_CHANNEL_ID = int(os.getenv("WINGO_SIGNAL_CHANNEL_ID", "-1005762378043"))
-WINGO_TYPE_ID = int(os.getenv("WINGO_TYPE_ID", "30"))
+WINGO_TYPE_ID = int(os.getenv("GAME_TYPE_ID", "30"))
 
 # --- Auto-Bet Bot Config ---
 AUTOBET_BOT_TOKEN = (
@@ -59,7 +59,6 @@ SIGNAL_PASSWORD = os.getenv("SIGNAL_PASSWORD", "").strip()
 
 AUTO_REBALANCE_PCT = 10.0
 
-# Pure-ASCII Unicode escapes so mobile copy-paste never strips emojis/symbols
 WIN_ICON = "\u2705"
 LOSS_ICON = "\u274c"
 PARTY_ICON = "\U0001f389"
@@ -1248,6 +1247,7 @@ async def poll_game_loop(
     if game_key == "WINGO":
         await asyncio.sleep(3.0)
 
+    print(f"[{stream.label}] Poll loop started (interval={interval}s).", flush=True)
     while True:
         stream.last_heartbeat = time.time()
         try:
@@ -1266,10 +1266,17 @@ async def poll_game_loop(
                             )
                         )
                         if token_expiring:
-                            ok = await engine.signal_client.ensure_authenticated(force=True)
+                            try:
+                                ok = await asyncio.wait_for(
+                                    engine.signal_client.ensure_authenticated(force=True),
+                                    timeout=6.0,
+                                )
+                            except asyncio.TimeoutError:
+                                ok = False
+                                print(f"[{stream.label}] Auth timed out; continuing.", flush=True)
                             if not ok and "429" in str(engine.signal_client.last_error):
-                                stream.rate_limit_until = time.time() + 20.0
-                                stream.signal_status = "429 Cooldown (20s)"
+                                stream.rate_limit_until = time.time() + 25.0
+                                stream.signal_status = "429 Cooldown (25s)"
                                 return
 
                     fetch_size = 60 if not stream.strategy.is_warmed_up else 10
@@ -1295,8 +1302,8 @@ async def poll_game_loop(
                             autobet_app=autobet_app,
                         )
                 elif "429" in str(engine.signal_client.last_error):
-                    stream.rate_limit_until = time.time() + 20.0
-                    stream.signal_status = "429 Cooldown (20s)"
+                    stream.rate_limit_until = time.time() + 25.0
+                    stream.signal_status = "429 Cooldown (25s)"
                 elif engine.signal_client.last_error:
                     stream.signal_status = f"Poll Warning: {engine.signal_client.last_error}"
 
@@ -1372,10 +1379,10 @@ async def start_web_server() -> web.AppRunner:
 def build_bot_app(token: str) -> Application:
     req = HTTPXRequest(
         connection_pool_size=8,
-        connect_timeout=15.0,
-        read_timeout=30.0,
-        write_timeout=15.0,
-        pool_timeout=30.0,
+        connect_timeout=10.0,
+        read_timeout=20.0,
+        write_timeout=10.0,
+        pool_timeout=20.0,
     )
     return (
         Application.builder()
@@ -1387,18 +1394,32 @@ def build_bot_app(token: str) -> Application:
 
 
 async def run_all_bots() -> None:
+    print("[BOOT] Starting web server...", flush=True)
     web_runner = await start_web_server()
+    print(f"[BOOT] Web server listening on port {PORT}.", flush=True)
 
+    init_status = "24/7 ON (Public History)"
     if SIGNAL_USERNAME and SIGNAL_PASSWORD:
         engine.signal_client.set_credentials(SIGNAL_USERNAME, SIGNAL_PASSWORD)
-        ok, msg = await engine.signal_client.login(SIGNAL_USERNAME, SIGNAL_PASSWORD)
-        init_status = "24/7 ON (Auto-Auth)" if ok else f"Auth Error: {msg}"
-    else:
-        init_status = "24/7 ON (Public History)"
+        print("[BOOT] Attempting initial API login...", flush=True)
+        try:
+            ok, msg = await asyncio.wait_for(
+                engine.signal_client.login(SIGNAL_USERNAME, SIGNAL_PASSWORD),
+                timeout=6.0,
+            )
+            init_status = "24/7 ON (Auto-Auth)" if ok else f"Auth Warning: {msg}"
+            print(f"[BOOT] Initial login result: ok={ok} msg={msg!r}", flush=True)
+        except asyncio.TimeoutError:
+            init_status = "24/7 ON (Public Fallback)"
+            print("[BOOT] Initial login timed out; continuing to bots.", flush=True)
+        except Exception as exc:
+            init_status = "24/7 ON (Public Fallback)"
+            print(f"[BOOT] Initial login error: {exc}", flush=True)
 
     for st in engine.streams.values():
         st.signal_status = init_status
 
+    print("[BOOT] Building Telegram bot apps...", flush=True)
     trx_signal_app = build_bot_app(TRX_SIGNAL_BOT_TOKEN)
     wingo_signal_app = build_bot_app(WINGO_SIGNAL_BOT_TOKEN) if WINGO_SIGNAL_BOT_TOKEN else None
     autobet_app = build_bot_app(AUTOBET_BOT_TOKEN)
@@ -1414,12 +1435,19 @@ async def run_all_bots() -> None:
     else:
         engine.streams["WINGO"].signal_status = "Set WINGO_SIGNAL_BOT_TOKEN in Env"
     await autobet_app.initialize()
+    print("[BOOT] Telegram bot apps initialized.", flush=True)
 
-    await autobet_app.bot.set_my_commands([
-        BotCommand("start", "Open the menu"),
-        BotCommand("menu", "Show menu keyboard"),
-        BotCommand("close", "Hide menu keyboard"),
-    ])
+    try:
+        await asyncio.wait_for(
+            autobet_app.bot.set_my_commands([
+                BotCommand("start", "Open the menu"),
+                BotCommand("menu", "Show menu keyboard"),
+                BotCommand("close", "Hide menu keyboard"),
+            ]),
+            timeout=6.0,
+        )
+    except Exception as exc:
+        print(f"[BOOT] set_my_commands skipped: {exc}", flush=True)
 
     await trx_signal_app.start()
     if wingo_signal_app:
@@ -1428,6 +1456,7 @@ async def run_all_bots() -> None:
 
     if autobet_app.updater:
         await autobet_app.updater.start_polling(drop_pending_updates=True)
+    print("[BOOT] Bots started and polling Telegram updates.", flush=True)
 
     tasks: Dict[str, asyncio.Task] = {
         "TRX": asyncio.create_task(poll_game_loop("TRX", POLL_INTERVAL, trx_signal_app, autobet_app)),
