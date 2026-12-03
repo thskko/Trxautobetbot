@@ -70,7 +70,6 @@ def _sign_payload(raw_payload: Dict[str, Any], language: int = 7) -> Dict[str, A
     t, sorted_obj = _build_sorted_sign_obj(raw_payload, language=language)
     compact_json = json.dumps(sorted_obj, separators=(",", ":"), ensure_ascii=False)
 
-    # Allow optional env override if a secret/salt is ever configured on Render
     prefix = os.getenv("SIGN_PREFIX", "")
     suffix = os.getenv("SIGN_SUFFIX", "")
     sign_mode = os.getenv("SIGN_MODE", "md5_json").strip().lower()
@@ -293,64 +292,49 @@ class SixLotteryClient:
         page_no: int = 1,
         page_size: int = 20,
     ) -> Tuple[bool, List[Dict[str, Any]], str]:
-        if int(type_id) in (13, 30):
-            endpoints = ("/api/webapi/GetNoaverageEmerdList", "/api/webapi/GetTRXNoaverageEmerdList")
-        else:
-            endpoints = ("/api/webapi/GetNoaverageEmerdList",)
+        path = "/api/webapi/GetNoaverageEmerdList"
+        payload = _sign_payload({
+            "typeId": int(type_id),
+            "pageNo": int(page_no),
+            "pageSize": int(page_size),
+        })
+        ok, data, err = await self._request_json("POST", path, payload=payload, max_retries=0)
+        code = data.get("code") if isinstance(data, dict) else None
+        msg = str(data.get("msg") or data.get("message") or "") if isinstance(data, dict) else ""
 
-        seen_paths = set()
-        last_err = ""
+        rows: List[Dict[str, Any]] = []
+        if ok and isinstance(data, dict):
+            container = data.get("data")
+            if isinstance(container, dict):
+                for key in ("list", "rows", "records", "dataList", "gameIssueList"):
+                    if isinstance(container.get(key), list):
+                        rows = [r for r in container[key] if isinstance(r, dict)]
+                        break
+            elif isinstance(container, list):
+                rows = [r for r in container if isinstance(r, dict)]
 
-        for path in endpoints:
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
+        print(
+            f"[HIST_DEBUG] typeId={type_id} path={path} ok={ok} code={code} msg={msg!r} rows_len={len(rows)} err={err!r}",
+            flush=True,
+        )
 
-            payload = _sign_payload({
-                "typeId": int(type_id),
-                "pageNo": int(page_no),
-                "pageSize": int(page_size),
-            })
-            ok, data, err = await self._request_json("POST", path, payload=payload, max_retries=0)
-            code = data.get("code") if isinstance(data, dict) else None
-            msg = str(data.get("msg") or data.get("message") or "") if isinstance(data, dict) else ""
+        parsed: List[Dict[str, Any]] = []
+        for row in rows:
+            issue = _extract_issue(row)
+            digit, premium = _extract_digit_and_premium(row)
+            if issue and digit is not None:
+                parsed.append({
+                    "issue": issue,
+                    "number": digit,
+                    "bs": _digit_to_bs(digit),
+                    "premium": premium,
+                })
 
-            rows: List[Dict[str, Any]] = []
-            if ok and isinstance(data, dict):
-                container = data.get("data")
-                if isinstance(container, dict):
-                    for key in ("list", "rows", "records", "dataList", "gameIssueList"):
-                        if isinstance(container.get(key), list):
-                            rows = [r for r in container[key] if isinstance(r, dict)]
-                            break
-                elif isinstance(container, list):
-                    rows = [r for r in container if isinstance(r, dict)]
+        if parsed:
+            self.last_error = ""
+            return True, parsed, ""
 
-            print(
-                f"[HIST_DEBUG] typeId={type_id} path={path} ok={ok} code={code} msg={msg!r} rows_len={len(rows)} err={err!r}",
-                flush=True,
-            )
-
-            parsed: List[Dict[str, Any]] = []
-            for row in rows:
-                issue = _extract_issue(row)
-                digit, premium = _extract_digit_and_premium(row)
-                if issue and digit is not None:
-                    parsed.append({
-                        "issue": issue,
-                        "number": digit,
-                        "bs": _digit_to_bs(digit),
-                        "premium": premium,
-                    })
-
-            if parsed:
-                self.last_error = ""
-                return True, parsed, ""
-
-            last_err = err or msg or f"Empty history (code={code})"
-            if "429" in last_err:
-                break
-
+        last_err = err or msg or f"Empty history (code={code})"
         self.last_error = last_err
         return False, [], last_err
 
