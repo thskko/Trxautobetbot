@@ -27,15 +27,15 @@ logging.getLogger("telegram.ext").setLevel(logging.WARNING)
 logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 
-# --- TRX WinGo (1Min) Signal Config ---
+# --- TRX WinGo Signal Config ---
 TRX_SIGNAL_BOT_TOKEN = os.getenv(
     "SIGNAL_BOT_TOKEN",
     "9204252768:AAGVjbFfPMGM4bBhdSGrD8Kc-Aq2Ba1Vk5g",
 ).strip()
 TRX_SIGNAL_CHANNEL_ID = int(os.getenv("SIGNAL_CHANNEL_ID", "-1005916088541"))
-TRX_TYPE_ID = int(os.getenv("GAME_TYPE_ID", "13"))
+TRX_TYPE_ID = int(os.getenv("GAME_TYPE_ID", "30"))
 
-# --- WinGo 30s Signal Config (New Channel + New Bot) ---
+# --- WinGo 30s Signal Config ---
 WINGO_SIGNAL_BOT_TOKEN = os.getenv(
     "WINGO_SIGNAL_BOT_TOKEN",
     "9233100136:AAHnGosz2h-liWeWUW1GI2F79KrsWMIfYX8",
@@ -1229,13 +1229,13 @@ def _compute_smart_sleep(stream: GameStreamState, base_interval: float) -> float
         return max(5.0, stream.rate_limit_until - now)
 
     if stream.last_result_at <= 0:
-        return max(6.0, base_interval)
+        return max(5.0, base_interval)
 
     elapsed = now - stream.last_result_at
     rem = stream.period_sec - elapsed
     if rem > 9.0:
-        return min(10.0, max(5.0, rem - 6.0))
-    return max(4.0, base_interval)
+        return min(8.0, max(4.0, rem - 5.0))
+    return max(3.5, base_interval)
 
 
 async def poll_game_loop(
@@ -1246,7 +1246,7 @@ async def poll_game_loop(
 ) -> None:
     stream = engine.streams[game_key]
     if game_key == "WINGO":
-        await asyncio.sleep(2.5)
+        await asyncio.sleep(2.0)
 
     while True:
         stream.last_heartbeat = time.time()
@@ -1257,14 +1257,20 @@ async def poll_game_loop(
                     return
 
                 async with engine.poll_lock:
-                    if not engine.signal_client.token and SIGNAL_USERNAME and SIGNAL_PASSWORD:
-                        ok = await engine.signal_client.ensure_authenticated(force=True)
-                        if not ok:
-                            if "429" in str(engine.signal_client.last_error):
+                    if SIGNAL_USERNAME and SIGNAL_PASSWORD:
+                        token_expiring = (
+                            not engine.signal_client.token
+                            or (
+                                engine.signal_client.token_expires_at > 0.0
+                                and time.time() >= engine.signal_client.token_expires_at - 60.0
+                            )
+                        )
+                        if token_expiring:
+                            ok = await engine.signal_client.ensure_authenticated(force=True)
+                            if not ok and "429" in str(engine.signal_client.last_error):
                                 stream.rate_limit_until = time.time() + 60.0
                                 stream.signal_status = "429 Cooldown (60s)"
                                 return
-                            stream.signal_status = f"Auth Error: {engine.signal_client.last_error}"
 
                     fetch_size = 60 if not stream.strategy.is_warmed_up else 10
                     _, history, _ = await engine.signal_client.get_history(
@@ -1272,7 +1278,7 @@ async def poll_game_loop(
                         page_no=1,
                         page_size=fetch_size,
                     )
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.35)
 
                 if history:
                     stream.signal_status = "24/7 ON"
@@ -1388,7 +1394,7 @@ async def run_all_bots() -> None:
         ok, msg = await engine.signal_client.login(SIGNAL_USERNAME, SIGNAL_PASSWORD)
         init_status = "24/7 ON (Auto-Auth)" if ok else f"Auth Error: {msg}"
     else:
-        init_status = "Missing SIGNAL_USERNAME / SIGNAL_PASSWORD in Render Env"
+        init_status = "24/7 ON (Public History)"
 
     for st in engine.streams.values():
         st.signal_status = init_status
