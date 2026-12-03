@@ -292,7 +292,7 @@ class SixLotteryClient:
         page_no: int = 1,
         page_size: int = 20,
     ) -> Tuple[bool, List[Dict[str, Any]], str]:
-        path = "/api/webapi/GetNoaverageEmerdList"
+        path = "/api/webapi/GetTRXNoaverageEmerdList" if int(type_id) == 13 else "/api/webapi/GetNoaverageEmerdList"
         payload = _sign_payload({
             "typeId": int(type_id),
             "pageNo": int(page_no),
