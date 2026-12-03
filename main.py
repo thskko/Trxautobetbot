@@ -268,9 +268,20 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
         sig_lvl = int(sig_pending.get("level", 1))
         tag = f"{sig_side}{sig_lvl}"
         if sig_side == latest_bs:
+            # Signal channel sends WIN celebration only; on LOSS no loss message is sent to channel
             await _send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}")
+            state.current_level = 1
+            state.block_index = 0
         else:
-            await _send_signal_channel(app, f"{E_LOSS} LOSS \u2014 {short_issue} ({tag})")
+            # Advance level on loss so next signal moves B1 -> B2 -> B3 -> B4
+            if sig_lvl < state.level_max:
+                state.current_level = sig_lvl + 1
+            else:
+                state.current_level = 1
+                if state.block_index < len(BLOCK_MULTIPLIERS) - 1:
+                    state.block_index += 1
+                else:
+                    state.block_index = 0
 
     pending = state.pending_bet
     if not pending:
@@ -282,7 +293,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
     side = pending["side"]
     amt = float(pending["amount"])
     mode = pending["mode"]
-    lvl = pending["level"]
     won = (side == latest_bs)
 
     if won:
@@ -295,8 +305,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             state.real_balance = round(state.real_balance + amt + payout, 2)
             if state.cached_real_balance is not None:
                 state.cached_real_balance = state.real_balance
-        state.current_level = 1
-        state.block_index = 0
         await _send_bet_log(
             app,
             f"{E_WIN} WIN [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | +{payout:.2f}\n"
@@ -305,14 +313,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
     else:
         state.net_pnl = round(state.net_pnl - amt, 2)
         state.losses += 1
-        if lvl < state.level_max:
-            state.current_level = lvl + 1
-        else:
-            state.current_level = 1
-            if state.block_index < len(BLOCK_MULTIPLIERS) - 1:
-                state.block_index += 1
-            else:
-                state.block_index = 0
         await _send_bet_log(
             app,
             f"{E_LOSS} LOSS [WINGO 30S | {mode}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
@@ -346,7 +346,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     blk = state.block_index + 1
     amt = state.step_amount()
 
-    # Signal channel without fire emoji: 291  B1
+    # Signal channel format: 291  B1 (no fire emoji, no loss message in channel)
     if state.signal_on:
         await _send_signal_channel(app, f"{short_next} \u2014 {side}{lvl}")
         state.pending_signal = {
