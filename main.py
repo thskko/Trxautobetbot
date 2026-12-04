@@ -139,6 +139,7 @@ class BotState:
         self.level_min: int = 2
         self.level_max: int = 4
         self.current_level: int = 1
+        self.rev_level: int = 1
         self.block_index: int = 0
         self.block_steps: List[List[int]] = [row[:] for row in DEFAULT_BLOCK_STEPS]
 
@@ -165,6 +166,16 @@ class BotState:
 
     def active_balance(self) -> float:
         return self.real_balance if self.mode == "REAL" else self.virtual_balance
+
+    def active_bet_level(self) -> int:
+        return self.rev_level if self.bet_direction == "REVERSE" else self.current_level
+
+    def set_active_bet_level(self, lvl: int) -> None:
+        safe_lvl = max(1, int(lvl))
+        if self.bet_direction == "REVERSE":
+            self.rev_level = safe_lvl
+        else:
+            self.current_level = safe_lvl
 
     def resolve_bet_side(self, signal_side: str) -> str:
         s = str(signal_side).strip().upper()
@@ -569,12 +580,13 @@ async def _perform_rebalance(reset_block: bool = True) -> Tuple[bool, str]:
     if reset_block:
         state.block_index = 0
         state.current_level = 1
+        state.rev_level = 1
         state.waiting_for_5_wins = False
         state.signal_win_streak = 0
         state.block_wins_count = 0
 
     details = _apply_rebalance_for_balance(bal)
-    return True, f"Rebalanced ({state.mode}) -> B{state.block_index + 1} / L{state.current_level}\n{details}"
+    return True, f"Rebalanced ({state.mode}) -> B{state.block_index + 1} / L{state.active_bet_level()}\n{details}"
 
 
 async def _check_auto_rebalance_10pct(app: Application) -> None:
@@ -602,6 +614,7 @@ def _format_info_text() -> str:
     bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_pnl is None else f"{state.target_pnl:+.2f}"
     dir_label = "FOLLOW (အတည့်)" if state.bet_direction == "FOLLOW" else "REVERSE (ပြောင်းပြန်)"
+    active_lvl = state.active_bet_level()
 
     b1, b2, b3 = state.block_steps
     b1_mark = f" {E_WIN} (Active)" if state.block_index == 0 else ""
@@ -621,7 +634,7 @@ def _format_info_text() -> str:
     return (
         f"{E_INFO} INFO (CTW + 5D-ESN)\n"
         f"{E_GAME} Game: WINGO 30S | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str} | TRX:{trx_str}\n"
-        f"{E_CHART} WR: {wr}% | {E_PIN} L{state.current_level} | Range: {state.range_label} | B{state.block_index + 1}\n"
+        f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | B{state.block_index + 1}\n"
         f"{E_TARGET} Bet Mode: {dir_label}\n"
         f"{status_line}"
         f"{E_MONEY} Bal: {bal_val:,.2f} | {E_CASH} P/L: {state.net_pnl:+.2f} | {E_TARGET} Tgt: {tgt_str}\n\n"
@@ -709,14 +722,17 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             amt = float(pending["amount"])
             mode = pending["mode"]
             bet_dir = str(pending.get("direction", "FOLLOW")).upper()
+            bet_lvl = int(pending.get("level", 1))
             won = (side == latest_bs)
 
             print(
-                f"[BET_DEBUG] settle issue={latest_issue}({short_issue}) result={latest_bs} side={side} dir={bet_dir} amt={amt} won={won}",
+                f"[BET_DEBUG] settle issue={latest_issue}({short_issue}) result={latest_bs} side={side} dir={bet_dir} lvl={bet_lvl} amt={amt} won={won}",
                 flush=True,
             )
 
             if won:
+                if bet_dir == "REVERSE":
+                    state.rev_level = 1
                 payout = round(amt * 0.96, 2)
                 state.net_pnl = round(state.net_pnl + payout, 2)
                 state.wins += 1
@@ -744,6 +760,8 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                     f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{extra_note}",
                 )
             else:
+                if bet_dir == "REVERSE":
+                    state.rev_level = max(1, bet_lvl + 1)
                 state.net_pnl = round(state.net_pnl - amt, 2)
                 state.losses += 1
                 await _send_bet_log(
@@ -778,11 +796,12 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     next_issue = str(int(latest_issue) + 1) if latest_issue.isdigit() else latest_issue
     short_next = next_issue[-3:]
 
-    lvl = state.current_level
+    sig_lvl = state.current_level
+    bet_lvl = state.active_bet_level()
     blk = state.block_index + 1
 
     print(
-        f"[NEW_ISSUE] latest={latest_issue}({latest_bs}) -> next={next_issue}({short_next}) sig={side}{lvl} bet={bet_side}({state.bet_direction}) blk=B{blk}",
+        f"[NEW_ISSUE] latest={latest_issue}({latest_bs}) -> next={next_issue}({short_next}) sig={side}{sig_lvl} bet={bet_side}{bet_lvl}({state.bet_direction}) blk=B{blk}",
         flush=True,
     )
 
@@ -792,9 +811,9 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         state.pending_signal = {
             "issue": next_issue,
             "side": side,
-            "level": lvl,
+            "level": sig_lvl,
         }
-        await _send_signal_channel(app, f"{short_next} \u2014 {side}{lvl}")
+        await _send_signal_channel(app, f"{short_next} \u2014 {side}{sig_lvl}")
 
     target_reached = (
         state.target_pnl is not None
@@ -809,14 +828,14 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if not state.auto_bet_on or state.waiting_for_5_wins:
         return
 
-    if lvl < state.level_min or lvl > state.level_max:
+    if bet_lvl < state.level_min or bet_lvl > state.level_max:
         await _send_bet_log(
             app,
-            f"{E_WAIT} [WINGO 30S | {state.mode}] \u2022 {short_next} \u2014 L{lvl} (Sig:{side} -> Bet:{bet_side}) | Outside Range {state.range_label}",
+            f"{E_WAIT} [WINGO 30S | {state.mode} | {state.bet_direction}] \u2022 {short_next} \u2014 L{bet_lvl} (Sig:{side}{sig_lvl} -> Bet:{bet_side}{bet_lvl}) | Outside Range {state.range_label}",
         )
         return
 
-    amt = state.step_amount_for_level(lvl)
+    amt = state.step_amount_for_level(bet_lvl)
     if state.mode == "VIRTUAL" and state.virtual_balance < amt:
         state.auto_bet_on = False
         await _send_bet_log(app, f"{E_WARN} VIRTUAL balance insufficient. Auto-Bet stopped.")
@@ -846,11 +865,11 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
                 "direction": state.bet_direction,
                 "amount": amt,
                 "mode": "REAL",
-                "level": lvl,
+                "level": bet_lvl,
             }
             await _send_bet_log(
                 app,
-                f"{E_TARGET} BET [WINGO 30S | REAL | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (Sig:{side} | L{lvl} | Range {state.range_label})\n"
+                f"{E_TARGET} BET [WINGO 30S | REAL | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (Sig:{side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
                 f"{E_MONEY} Amount: {amt:,} | Block {blk}",
             )
         else:
@@ -858,7 +877,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
                 print(f"[BET_SKIP_SETTLED] issue={next_issue} msg={bet_msg}", flush=True)
             await _send_bet_log(
                 app,
-                f"{E_WARN} BET FAILED [WINGO 30S | REAL | {state.bet_direction}] \u2022 {short_next} (L{lvl}) | Error: {bet_msg}",
+                f"{E_WARN} BET FAILED [WINGO 30S | REAL | {state.bet_direction}] \u2022 {short_next} (L{bet_lvl}) | Error: {bet_msg}",
             )
     else:
         state.virtual_balance = round(state.virtual_balance - amt, 2)
@@ -869,11 +888,11 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             "direction": state.bet_direction,
             "amount": amt,
             "mode": "VIRTUAL",
-            "level": lvl,
+            "level": bet_lvl,
         }
         await _send_bet_log(
             app,
-            f"{E_TARGET} BET [WINGO 30S | VIRTUAL | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (Sig:{side} | L{lvl} | Range {state.range_label})\n"
+            f"{E_TARGET} BET [WINGO 30S | VIRTUAL | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (Sig:{side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
             f"{E_MONEY} Amount: {amt:,} | Block {blk}",
         )
 
@@ -1007,7 +1026,11 @@ async def _set_bet_direction(update: Update, direction: str) -> None:
         state.chat_ids.add(update.effective_chat.id)
     _close_submenus()
     state.bet_direction = "REVERSE" if direction == "REVERSE" else "FOLLOW"
-    label = "အတည့်ယူ bet မည် (FOLLOW)" if state.bet_direction == "FOLLOW" else "ပြောင်းပြန်ယူ bet မည် (REVERSE)"
+    if state.bet_direction == "REVERSE":
+        state.rev_level = 1
+        label = "ပြောင်းပြန်ယူ bet မည် (REVERSE | ကိုယ်ပိုင် Bet Level သီးခြား)"
+    else:
+        label = "အတည့်ယူ bet မည် (FOLLOW | Signal Level အတိုင်း)"
     if update.message:
         await update.message.reply_text(
             f"{E_TARGET} Signal Bet Mode: {label}",
@@ -1126,6 +1149,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(msg, reply_markup=_reply_keyboard())
     elif low == "reset":
         state.current_level = 1
+        state.rev_level = 1
         state.block_index = 0
         state.block_steps = [row[:] for row in DEFAULT_BLOCK_STEPS]
         state.waiting_for_5_wins = False
@@ -1181,6 +1205,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.message.reply_text(f"Switched to {state.mode} mode.", reply_markup=_reply_keyboard())
     elif data == "cmd_toggle_direction":
         state.bet_direction = "REVERSE" if state.bet_direction == "FOLLOW" else "FOLLOW"
+        if state.bet_direction == "REVERSE":
+            state.rev_level = 1
         await query.message.reply_text(f"Signal Bet Mode: {state.bet_direction}", reply_markup=_reply_keyboard())
     elif data == "cmd_toggle_autobet":
         state.auto_bet_on = not state.auto_bet_on
