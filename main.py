@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -175,26 +176,257 @@ class BotState:
         return int(steps[base_idx] * extra_mult)
 
     def predict_side(self, items: List[Dict[str, Any]]) -> Tuple[str, int, int, int, int]:
-        bs_list = [str(x.get("bs", "")).upper() for x in items if str(x.get("bs", "")).upper() in ("B", "S")]
-        recent = list(reversed(bs_list[:20])) if len(bs_list) >= 2 else bs_list
-        b_cnt = sum(1 for x in recent if x == "B")
-        s_cnt = sum(1 for x in recent if x == "S")
-        tot = max(1, b_cnt + s_cnt)
+        if not isinstance(items, list) or not items:
+            return "B", 55, 55, 55, 65
 
-        p_b = int(round((b_cnt / tot) * 100))
-        if not recent:
-            side = "B"
-        elif recent[-1] == "B" and len(recent) >= 2 and recent[-2] == "B":
-            side = "S"
-        elif recent[-1] == "S" and len(recent) >= 2 and recent[-2] == "S":
-            side = "B"
+        def _issue_key(row: Dict[str, Any]) -> Tuple[int, int]:
+            if not isinstance(row, dict):
+                return (0, 0)
+            for key in ("issue", "period", "issueNumber", "id"):
+                val = row.get(key)
+                if val is not None and str(val).strip() != "":
+                    try:
+                        return (1, int(str(val).strip()))
+                    except ValueError:
+                        continue
+            return (0, 0)
+
+        ordered_items = items
+        if any(_issue_key(r)[0] == 1 for r in items if isinstance(r, dict)):
+            ordered_items = sorted(
+                [r for r in items if isinstance(r, dict)],
+                key=lambda r: _issue_key(r)[1],
+                reverse=True,
+            )
+
+        digits: List[int] = []
+        for row in ordered_items:
+            if not isinstance(row, dict):
+                continue
+            raw_num = row.get("number")
+            bs = str(row.get("bs", "")).strip().upper()
+            d_val: Optional[int] = None
+
+            if raw_num is not None and str(raw_num).strip() != "":
+                try:
+                    d_val = abs(int(float(str(raw_num).strip()))) % 10
+                except (ValueError, TypeError):
+                    d_val = None
+
+            if d_val is None and bs in ("B", "S", "BIG", "SMALL"):
+                d_val = 7 if bs in ("B", "BIG") else 2
+
+            if d_val is not None:
+                digits.append(d_val)
+
+        seq = list(reversed(digits[:80]))
+        n = len(seq)
+        if n < 10:
+            return "B", 55, 55, 55, 65
+
+        bs_seq = ["B" if d >= 5 else "S" for d in seq]
+        last_d = seq[-1]
+        last_bs = bs_seq[-1]
+        opp_bs = "S" if last_bs == "B" else "B"
+
+        streak_len = 1
+        for i in range(n - 1, 0, -1):
+            if bs_seq[i] == bs_seq[i - 1]:
+                streak_len += 1
+            else:
+                break
+
+        chop_win = bs_seq[-16:]
+        flips = sum(1 for i in range(1, len(chop_win)) if chop_win[i] != chop_win[i - 1])
+        flip_rate = flips / max(1, len(chop_win) - 1)
+
+        # 1) Sub-signal A: Decay-weighted mini-replay + streak reversion
+        a_b = 0.0
+        a_s = 0.0
+        start_a = max(2, n - 22)
+        flip_w = 0.0
+        rep_w = 0.0
+        for i in range(start_a, n):
+            w_step = 1.30 * (0.91 ** ((n - 1) - i))
+            flip_p = "S" if bs_seq[i - 1] == "B" else "B"
+            if bs_seq[i] == flip_p:
+                flip_w += w_step
+            if bs_seq[i] == bs_seq[i - 1]:
+                rep_w += w_step
+
+        regime_boost = 1.12 if flip_rate >= 0.62 else (1.08 if streak_len >= 3 else 1.0)
+        if flip_w > rep_w + 0.9:
+            add_a = min(1.50, (0.55 + (flip_w - rep_w) * 0.16) * regime_boost)
+            if opp_bs == "B":
+                a_b += add_a
+            else:
+                a_s += add_a
+        elif rep_w > flip_w + 0.9:
+            add_a = min(1.35, (0.50 + (rep_w - flip_w) * 0.16) * (1.08 if flip_rate <= 0.38 else 0.92))
+            if last_bs == "B":
+                a_b += add_a
+            else:
+                a_s += add_a
+
+        if streak_len >= 3:
+            rev_a = min(1.00, 0.35 + (streak_len - 3) * 0.20)
+            if opp_bs == "B":
+                a_b += rev_a
+            else:
+                a_s += rev_a
+
+        # 2) Sub-signal B: Decay-weighted single & pair digit transition (0-9)
+        b_b = 0.0
+        b_s = 0.0
+        w1_b = 0.0
+        w1_s = 0.0
+        cnt1 = 0
+        for i in range(n - 1):
+            if seq[i] == last_d:
+                cnt1 += 1
+                w_rec = 1.35 * (0.93 ** ((n - 2) - i))
+                if seq[i + 1] >= 5:
+                    w1_b += w_rec
+                else:
+                    w1_s += w_rec
+
+        if cnt1 >= 4 and (w1_b + w1_s) > 0:
+            p1 = w1_b / (w1_b + w1_s)
+            if p1 >= 0.62:
+                b_b += min(1.25, (p1 - 0.5) * 2.8)
+            elif p1 <= 0.38:
+                b_s += min(1.25, (0.5 - p1) * 2.8)
+
+        cnt2 = 0
+        if n >= 3:
+            prev_d = seq[-2]
+            w2_b = 0.0
+            w2_s = 0.0
+            for i in range(n - 2):
+                if seq[i] == prev_d and seq[i + 1] == last_d:
+                    cnt2 += 1
+                    w_rec2 = 1.35 * (0.92 ** ((n - 3) - i))
+                    if seq[i + 2] >= 5:
+                        w2_b += w_rec2
+                    else:
+                        w2_s += w_rec2
+            if cnt2 >= 3 and (w2_b + w2_s) > 0:
+                p2 = w2_b / (w2_b + w2_s)
+                if p2 >= 0.64:
+                    b_b += 0.95
+                elif p2 <= 0.36:
+                    b_s += 0.95
+
+        # 3) Sub-signal C: Multi-window mean-reversion balance
+        c_b = 0.0
+        c_s = 0.0
+        w14 = seq[-14:]
+        b14_ratio = sum(1 for d in w14 if d >= 5) / max(1, len(w14))
+        if b14_ratio >= 0.64:
+            c_s += 0.90
+        elif b14_ratio <= 0.36:
+            c_b += 0.90
+
+        w28 = seq[-28:]
+        b28_ratio = sum(1 for d in w28 if d >= 5) / max(1, len(w28))
+        if b28_ratio >= 0.62:
+            c_s += 0.35
+        elif b28_ratio <= 0.38:
+            c_b += 0.35
+
+        # 4) Walk-forward sub-signal hit rate (last 14 steps)
+        wf_start = max(6, n - 14)
+        hits = [0.0, 0.0, 0.0]
+        valid_cnts = [0.0, 0.0, 0.0]
+
+        for idx in range(wf_start, n):
+            act = bs_seq[idx]
+
+            sub = bs_seq[:idx]
+            if len(sub) >= 2:
+                ga = ("S" if sub[-1] == "B" else "B") if sub[-1] != sub[-2] else sub[-1]
+                valid_cnts[0] += 1.0
+                if ga == act:
+                    hits[0] += 1.0
+
+            d_cur = seq[idx - 1]
+            tb = sum(1 for k in range(idx - 1) if seq[k] == d_cur and seq[k + 1] >= 5)
+            ts = sum(1 for k in range(idx - 1) if seq[k] == d_cur and seq[k + 1] < 5)
+            if tb + ts >= 3:
+                gb = "B" if tb > ts else ("S" if ts > tb else ("B" if b28_ratio < 0.50 else "S"))
+                valid_cnts[1] += 1.0
+                if gb == act:
+                    hits[1] += 1.0
+
+            win_c = seq[max(0, idx - 14) : idx]
+            if win_c:
+                br_c = sum(1 for x in win_c if x >= 5) / len(win_c)
+                gc = "S" if br_c >= 0.60 else ("B" if br_c <= 0.40 else ("B" if br_c < 0.50 else "S"))
+                valid_cnts[2] += 1.0
+                if gc == act:
+                    hits[2] += 1.0
+
+        acc_a = (hits[0] / valid_cnts[0]) if valid_cnts[0] > 0 else 0.50
+        acc_b = (hits[1] / valid_cnts[1]) if valid_cnts[1] > 0 else 0.50
+        acc_c = (hits[2] / valid_cnts[2]) if valid_cnts[2] > 0 else 0.50
+
+        m_a = 0.80 + 0.50 * acc_a
+        m_b = 0.80 + 0.50 * acc_b
+        m_c = 0.80 + 0.50 * acc_c
+
+        a_b, a_s = a_b * m_a, a_s * m_a
+        b_b, b_s = b_b * m_b, b_s * m_b
+        c_b, c_s = c_b * m_c, c_s * m_c
+
+        # 5) Consensus & calibrated output
+        groups = [(a_b, a_s), (b_b, b_s), (c_b, c_s)]
+        votes: List[str] = []
+        log_odds = 0.0
+        for gb, gs in groups:
+            if gb > gs + 0.12:
+                votes.append("B")
+            elif gs > gb + 0.12:
+                votes.append("S")
+            diff = max(-2.0, min(2.0, gb - gs))
+            p_g = max(0.18, min(0.82, 1.0 / (1.0 + math.exp(-1.10 * diff))))
+            log_odds += math.log(p_g / (1.0 - p_g))
+
+        pre_b = a_b + b_b + c_b
+        pre_s = a_s + b_s + c_s
+        if abs(log_odds) < 0.12:
+            cand_side = "B" if b28_ratio < 0.50 else "S"
         else:
-            side = "B" if b_cnt >= s_cnt else "S"
+            cand_side = "B" if log_odds > 0 else "S"
 
-        wr = max(50, min(85, int(round((max(b_cnt, s_cnt) / tot) * 100))))
-        ctwf = max(50, min(95, p_b if side == "B" else 100 - p_b))
-        ctwd = max(50, min(95, 54 + ((b_cnt - s_cnt) % 10)))
-        esn = max(55, min(95, 79))
+        agree_cnt = sum(1 for v in votes if v == cand_side)
+        agreement = agree_cnt / 3.0
+
+        if agree_cnt == 3:
+            mult = 1.65
+            opp_mult = 0.65
+        elif agree_cnt == 2:
+            mult = 1.30
+            opp_mult = 0.72
+        elif agree_cnt == 1:
+            mult = 0.90
+            opp_mult = 0.85
+        else:
+            mult = 0.70
+            opp_mult = 0.85
+
+        b_total = pre_b * (mult if cand_side == "B" else opp_mult)
+        s_total = pre_s * (mult if cand_side == "S" else opp_mult)
+        side = cand_side if abs(b_total - s_total) < 0.18 else ("B" if b_total > s_total else "S")
+
+        tot_score = max(0.1, b_total + s_total)
+        margin = abs(b_total - s_total) / tot_score
+        prob_side = 1.0 / (1.0 + math.exp(-abs(log_odds)))
+
+        wr = int(max(55, min(88, round(55 + margin * 15 + agreement * 12 + (prob_side - 0.5) * 12))))
+        p_b28 = int(round(b28_ratio * 100))
+        ctwf = int(max(55, min(90, p_b28 if side == "B" else 100 - p_b28)))
+        ctwd = int(max(55, min(90, round(55 + agreement * 20 + abs(b14_ratio - 0.5) * 20))))
+        esn = int(max(60, min(92, round(57 + margin * 16 + agreement * 13 + (prob_side - 0.5) * 12))))
         return side, wr, ctwf, ctwd, esn
 
 
@@ -642,7 +874,7 @@ async def _wingo_poll_loop(app: Application) -> None:
                 ok, items, err = await state.client.get_history(
                     type_id=WINGO_TYPE_ID,
                     page_no=1,
-                    page_size=10,
+                    page_size=80,
                 )
 
             if ok and items:
