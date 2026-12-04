@@ -625,7 +625,7 @@ def _format_info_text() -> str:
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
 
     if state.waiting_for_5_wins:
-        status_line = f"{E_WAIT} Wait 5 Sig Wins: {state.signal_win_streak}/5 -> Next B{state.pending_block_target_after_5_wins + 1}\n"
+        status_line = f"{E_WAIT} Wait 5 Wins: {state.signal_win_streak}/5 -> Next B{state.pending_block_target_after_5_wins + 1}\n"
     elif state.block_index > 0:
         status_line = f"{E_PIN} B{state.block_index + 1} Wins to B1: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
     else:
@@ -671,18 +671,34 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             state.pending_signal = None
             sig_side = str(sig_pending.get("side", "B")).upper()
             sig_lvl = int(sig_pending.get("level", 1))
+            rev_side = "S" if sig_side == "B" else "B"
+            prev_rev_lvl = state.rev_level
             tag = f"{sig_side}{sig_lvl}"
             sig_won = (sig_side == latest_bs)
+            rev_won = (rev_side == latest_bs)
+
+            # Update independent reverse level on every round (even when outside range)
+            if rev_won:
+                state.rev_level = 1
+            else:
+                state.rev_level = max(1, prev_rev_lvl + 1)
 
             print(
-                f"[SIG_DEBUG] settle issue={latest_issue}({short_issue}) result={latest_bs} pred={tag} won={sig_won}",
+                f"[SIG_DEBUG] settle issue={latest_issue}({short_issue}) result={latest_bs} pred={tag} won={sig_won} rev_side={rev_side} rev_won={rev_won} rev_lvl={prev_rev_lvl}->{state.rev_level}",
                 flush=True,
             )
 
             if sig_won:
                 await _send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}")
                 state.current_level = 1
+            else:
+                state.current_level = max(1, sig_lvl + 1)
 
+            # Track active direction win/loss for range max & 5-win recovery
+            dir_won = rev_won if state.bet_direction == "REVERSE" else sig_won
+            dir_prev_lvl = prev_rev_lvl if state.bet_direction == "REVERSE" else sig_lvl
+
+            if dir_won:
                 if state.waiting_for_5_wins:
                     state.signal_win_streak += 1
                     if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
@@ -693,24 +709,22 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                         state.block_wins_count = 0
                         await _send_bet_log(
                             app,
-                            f"{E_WIN} 5 Signal Wins reached! Advancing to B{state.block_index + 1} (Range {state.range_label}).",
+                            f"{E_WIN} 5 {state.bet_direction} Wins reached! Advancing to B{state.block_index + 1} (Range {state.range_label}).",
                         )
                     else:
                         await _send_bet_log(
                             app,
-                            f"{E_WAIT} Signal Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for B{state.pending_block_target_after_5_wins + 1}).",
+                            f"{E_WAIT} {state.bet_direction} Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for B{state.pending_block_target_after_5_wins + 1}).",
                         )
             else:
-                next_lvl = max(1, sig_lvl + 1)
-                state.current_level = next_lvl
-                if not state.waiting_for_5_wins and sig_lvl >= state.level_max:
+                if not state.waiting_for_5_wins and dir_prev_lvl >= state.level_max:
                     state.waiting_for_5_wins = True
                     state.signal_win_streak = 0
                     state.pending_block_target_after_5_wins = min(2, state.block_index + 1)
                     await _send_bet_log(
                         app,
-                        f"{E_WARN} Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1}. "
-                        f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} signal wins -> B{state.pending_block_target_after_5_wins + 1}.",
+                        f"{E_WARN} Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1} ({state.bet_direction}). "
+                        f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} wins -> B{state.pending_block_target_after_5_wins + 1}.",
                     )
 
     pending = state.pending_bet
@@ -731,8 +745,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             )
 
             if won:
-                if bet_dir == "REVERSE":
-                    state.rev_level = 1
                 payout = round(amt * 0.96, 2)
                 state.net_pnl = round(state.net_pnl + payout, 2)
                 state.wins += 1
@@ -760,8 +772,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                     f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{extra_note}",
                 )
             else:
-                if bet_dir == "REVERSE":
-                    state.rev_level = max(1, bet_lvl + 1)
                 state.net_pnl = round(state.net_pnl - amt, 2)
                 state.losses += 1
                 await _send_bet_log(
@@ -770,7 +780,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                     f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
                 )
 
-    if sig_won is True:
+    if sig_won is not None:
         await _check_auto_rebalance_10pct(app)
 
 
@@ -805,15 +815,16 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         flush=True,
     )
 
-    # 2) Send signal immediately without waiting for bet delay
-    if state.signal_on and next_issue != state.last_sent_signal_issue:
+    # 2) Track pending signal every issue (even if channel broadcast is toggled off)
+    if next_issue != state.last_sent_signal_issue:
         state.last_sent_signal_issue = next_issue
         state.pending_signal = {
             "issue": next_issue,
             "side": side,
             "level": sig_lvl,
         }
-        await _send_signal_channel(app, f"{short_next} \u2014 {side}{sig_lvl}")
+        if state.signal_on:
+            await _send_signal_channel(app, f"{short_next} \u2014 {side}{sig_lvl}")
 
     target_reached = (
         state.target_pnl is not None
@@ -1027,10 +1038,9 @@ async def _set_bet_direction(update: Update, direction: str) -> None:
     _close_submenus()
     state.bet_direction = "REVERSE" if direction == "REVERSE" else "FOLLOW"
     if state.bet_direction == "REVERSE":
-        state.rev_level = 1
-        label = "ပြောင်းပြန်ယူ bet မည် (REVERSE | ကိုယ်ပိုင် Bet Level သီးခြား)"
+        label = f"ပြောင်းပြန်ယူ bet မည် (REVERSE | လက်ရှိ BetL{state.rev_level})"
     else:
-        label = "အတည့်ယူ bet မည် (FOLLOW | Signal Level အတိုင်း)"
+        label = f"အတည့်ယူ bet မည် (FOLLOW | လက်ရှိ SigL{state.current_level})"
     if update.message:
         await update.message.reply_text(
             f"{E_TARGET} Signal Bet Mode: {label}",
@@ -1052,7 +1062,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     state.auto_bet_on = True
     if update.message:
         await update.message.reply_text(
-            f"{E_WIN} Auto-Bet STARTED ({state.mode} | {state.bet_direction} | Range {state.range_label} | B{state.block_index + 1}).",
+            f"{E_WIN} Auto-Bet STARTED ({state.mode} | {state.bet_direction} | Range {state.range_label} | B{state.block_index + 1} | L{state.active_bet_level()}).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1205,8 +1215,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.message.reply_text(f"Switched to {state.mode} mode.", reply_markup=_reply_keyboard())
     elif data == "cmd_toggle_direction":
         state.bet_direction = "REVERSE" if state.bet_direction == "FOLLOW" else "FOLLOW"
-        if state.bet_direction == "REVERSE":
-            state.rev_level = 1
         await query.message.reply_text(f"Signal Bet Mode: {state.bet_direction}", reply_markup=_reply_keyboard())
     elif data == "cmd_toggle_autobet":
         state.auto_bet_on = not state.auto_bet_on
