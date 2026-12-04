@@ -98,6 +98,7 @@ class SixLotteryClient:
         self.origin_url = (env_origin or origin_url or DEFAULT_ORIGIN).rstrip("/")
         self.timeout_sec = timeout_sec
         self._session: Optional[aiohttp.ClientSession] = None
+        self._relogin_lock = asyncio.Lock()
 
         self.username: str = ""
         self.password: str = ""
@@ -173,6 +174,25 @@ class SixLotteryClient:
             headers["Authorization"] = bearer
             headers["token"] = raw_tok.removeprefix("Bearer ").removeprefix("bearer ").strip()
         return headers
+
+    @staticmethod
+    def _is_auth_failure(status_code: int, text: str) -> bool:
+        low = (text or "").lower()
+        return (
+            status_code in (401, 403)
+            or "no operation permission" in low
+            or '"code":4' in low
+        )
+
+    async def _auto_relogin(self) -> bool:
+        if not self.username or not self.password:
+            print("[AUTH_401] Cannot auto-relogin: no saved username/password.", flush=True)
+            return False
+        async with self._relogin_lock:
+            print(f"[AUTH_401] Session invalid/expired. Re-logging in user={self.username}...", flush=True)
+            ok, msg = await self.login(self.username, self.password)
+            print(f"[AUTH_401] Re-login result ok={ok} msg={msg!r}", flush=True)
+            return ok
 
     async def _request_json(
         self,
@@ -364,13 +384,16 @@ class SixLotteryClient:
         _, items, _ = await self.get_history(type_id=type_id, page_no=1, page_size=page_size)
         return items
 
-    async def get_balance(self) -> Tuple[bool, float, str]:
+    async def get_balance(self, _retry: bool = False) -> Tuple[bool, float, str]:
         if not self.token and self.username and self.password:
             await self.ensure_authenticated(force=True)
 
         for path in ("/api/webapi/GetUserAmount", "/api/webapi/getUserAmount"):
             ok, data, err = await self._request_json("POST", path, payload=_sign_payload({}), max_retries=0)
             if not ok:
+                if not _retry and self._is_auth_failure(self.last_status_code, err):
+                    if await self._auto_relogin():
+                        return await self.get_balance(_retry=True)
                 continue
             payload_data = data.get("data") if isinstance(data.get("data"), dict) else data
             for key in ("amount", "balance", "money", "userAmount"):
@@ -394,6 +417,7 @@ class SixLotteryClient:
         side: str,
         amount: int,
         mode: str = "REAL",
+        _retry: bool = False,
     ) -> Tuple[bool, str]:
         if not self.token:
             ok_auth = await self.ensure_authenticated(force=True)
@@ -425,6 +449,7 @@ class SixLotteryClient:
         code: Any = None
         msg = ""
         err = ""
+        status_code = 0
 
         try:
             session = await self._get_session()
@@ -434,6 +459,7 @@ class SixLotteryClient:
                 headers=self._headers(),
                 timeout=bet_timeout,
             ) as resp:
+                status_code = resp.status
                 self.last_status_code = resp.status
                 raw_text = await resp.text()
                 if resp.status == 429:
@@ -465,6 +491,17 @@ class SixLotteryClient:
             f"[BET_DEBUG] mode={mode} typeId={type_id} issue={issue_number} side={side} selectType={select_type} total_amt={total_amount} api_amt={api_amount} betCount={bet_count} ok={ok} code={code} msg={msg!r} err={err!r}",
             flush=True,
         )
+
+        if not _retry and self._is_auth_failure(status_code, f"{err} {msg}"):
+            if await self._auto_relogin():
+                return await self.place_bet(
+                    type_id=type_id,
+                    issue_number=issue_number,
+                    side=side,
+                    amount=amount,
+                    mode=mode,
+                    _retry=True,
+                )
 
         if ok and code in (0, 200, "0", "200"):
             return True, msg or "Bet placed"
