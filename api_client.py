@@ -384,6 +384,38 @@ class SixLotteryClient:
         _, items, _ = await self.get_history(type_id=type_id, page_no=1, page_size=page_size)
         return items
 
+    async def _resolve_full_issue_number(self, type_id: int, issue_number: str) -> str:
+        raw_issue = str(issue_number or "").strip()
+        if not raw_issue or len(raw_issue) > 6 or not raw_issue.isdigit():
+            return raw_issue
+
+        ok, items, _ = await self.get_history(type_id=int(type_id), page_no=1, page_size=10)
+        if not ok or not items:
+            return raw_issue
+
+        suffix_len = len(raw_issue)
+        candidates: List[str] = []
+        for item in items:
+            iss = str(item.get("issue") or "").strip()
+            if iss.isdigit() and len(iss) > suffix_len and iss.endswith(raw_issue):
+                candidates.append(iss)
+
+        if candidates:
+            latest_matched = max(candidates, key=lambda s: int(s))
+            prefix = latest_matched[:-suffix_len]
+            return f"{prefix}{raw_issue}"
+
+        latest_all = max(
+            (str(item.get("issue") or "").strip() for item in items if str(item.get("issue") or "").strip().isdigit()),
+            key=lambda s: int(s),
+            default="",
+        )
+        if latest_all and len(latest_all) > suffix_len:
+            prefix = latest_all[:-suffix_len]
+            return f"{prefix}{raw_issue}"
+
+        return raw_issue
+
     async def get_balance(self, _retry: bool = False) -> Tuple[bool, float, str]:
         if not self.token and self.username and self.password:
             await self.ensure_authenticated(force=True)
@@ -424,6 +456,7 @@ class SixLotteryClient:
             if not ok_auth:
                 return False, self.last_error or "Not authenticated"
 
+        resolved_issue = await self._resolve_full_issue_number(type_id=int(type_id), issue_number=str(issue_number))
         total_amount = max(1, int(amount))
         base_unit = 100
         if total_amount % base_unit == 0:
@@ -436,7 +469,7 @@ class SixLotteryClient:
         select_type = 13 if str(side).upper() == "B" else 14
         payload = _sign_payload({
             "typeId": int(type_id),
-            "issuenumber": str(issue_number),
+            "issuenumber": str(resolved_issue),
             "amount": api_amount,
             "betCount": bet_count,
             "gameType": 2,
@@ -444,7 +477,8 @@ class SixLotteryClient:
         })
 
         bet_timeout = aiohttp.ClientTimeout(total=3.5, connect=2.0, sock_read=3.0)
-        url = f"{self.base_url}/api/webapi/GameBetting"
+        bet_path = "/api/webapi/GameTRXBetting" if int(type_id) == 13 else "/api/webapi/GameBetting"
+        url = f"{self.base_url}{bet_path}"
         ok = False
         code: Any = None
         msg = ""
@@ -488,7 +522,7 @@ class SixLotteryClient:
             self.last_error = err
 
         print(
-            f"[BET_DEBUG] mode={mode} typeId={type_id} issue={issue_number} side={side} selectType={select_type} total_amt={total_amount} api_amt={api_amount} betCount={bet_count} ok={ok} code={code} msg={msg!r} err={err!r}",
+            f"[BET_DEBUG] mode={mode} path={bet_path} typeId={type_id} issue={resolved_issue} raw_issue={issue_number} side={side} selectType={select_type} total_amt={total_amount} api_amt={api_amount} betCount={bet_count} ok={ok} code={code} msg={msg!r} err={err!r}",
             flush=True,
         )
 
