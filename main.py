@@ -64,7 +64,7 @@ TRX_SIGNAL_RE = re.compile(
     r"\btrx\b[^\d]*(\d+)\b.*?\b(big|small|b|s)\b",
     re.IGNORECASE | re.DOTALL,
 )
-TRX_WIN_RE = re.compile(r"\bwin\b|🏅", re.IGNORECASE)
+TRX_WIN_RE = re.compile(r"\bwin\b|", re.IGNORECASE)
 
 DEFAULT_BLOCK_STEPS: List[List[int]] = [
     [100, 200, 400],
@@ -78,7 +78,7 @@ RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
     "4-6": (4, 6),
     "5-7": (5, 7),
 }
-REQUIRED_WINS_TO_ADVANCE_OR_RESET = 3
+REQUIRED_WINS_TO_ADVANCE_OR_RESET = 5
 
 
 def _parse_int_id(val: Optional[str]) -> Optional[int]:
@@ -203,9 +203,9 @@ class BotState:
         self.block_index: int = 0
         self.block_steps: List[List[int]] = [row[:] for row in DEFAULT_BLOCK_STEPS]
 
-        self.waiting_for_3_wins: bool = False
+        self.waiting_for_5_wins: bool = False
         self.signal_win_streak: int = 0
-        self.pending_block_target_after_3_wins: int = 1
+        self.pending_block_target_after_5_wins: int = 1
 
         self.block_wins_count: int = 0
 
@@ -648,7 +648,7 @@ async def _perform_rebalance(reset_block: bool = True) -> Tuple[bool, str]:
         state.block_index = 0
         state.current_level = 1
         state.rev_level = 1
-        state.waiting_for_3_wins = False
+        state.waiting_for_5_wins = False
         state.signal_win_streak = 0
         state.block_wins_count = 0
 
@@ -657,7 +657,7 @@ async def _perform_rebalance(reset_block: bool = True) -> Tuple[bool, str]:
 
 
 async def _check_auto_rebalance_10pct(app: Application) -> None:
-    if state.waiting_for_3_wins:
+    if state.waiting_for_5_wins:
         return
     bal = state.active_balance()
     if state.last_rebalance_balance <= 0:
@@ -695,8 +695,8 @@ def _format_info_text() -> str:
     tot_games = state.wins + state.losses
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
 
-    if state.waiting_for_3_wins:
-        status_line = f"{E_WAIT} Wait {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins: {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} -> Next B{state.pending_block_target_after_3_wins + 1}\n"
+    if state.waiting_for_5_wins:
+        status_line = f"{E_WAIT} Wait {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins: {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} -> Next B{state.pending_block_target_after_5_wins + 1}\n"
     elif state.block_index > 0:
         status_line = f"{E_PIN} B{state.block_index + 1} Wins to B1: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
     else:
@@ -732,12 +732,12 @@ def _pick_latest_item(items: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 async def _apply_win_progression(app: Application, game_tag: str) -> None:
-    if state.waiting_for_3_wins:
+    if state.waiting_for_5_wins:
         state.signal_win_streak += 1
         if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-            target_b = min(2, state.pending_block_target_after_3_wins)
+            target_b = min(2, state.pending_block_target_after_5_wins)
             state.block_index = target_b
-            state.waiting_for_3_wins = False
+            state.waiting_for_5_wins = False
             state.signal_win_streak = 0
             state.block_wins_count = 0
             await _send_bet_log(
@@ -747,19 +747,38 @@ async def _apply_win_progression(app: Application, game_tag: str) -> None:
         else:
             await _send_bet_log(
                 app,
-                f"{E_WAIT} [{game_tag}] {state.bet_direction} Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for B{state.pending_block_target_after_3_wins + 1}).",
+                f"{E_WAIT} [{game_tag}] {state.bet_direction} Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for B{state.pending_block_target_after_5_wins + 1}).",
             )
 
 
 async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int) -> None:
-    if not state.waiting_for_3_wins and prev_lvl >= state.level_max:
-        state.waiting_for_3_wins = True
+    if prev_lvl < state.level_max:
+        return
+
+    # Block 3 (index >= 2) အထိ ရှုံးသွားခဲ့ရင် B3 နဲ့ ဆက်မလိုက်ဘဲ လက်ကျန် balance ကို Block 3 ခု ပြန်ခွဲပြီး B1 မှ ပြန်စမယ်
+    if state.block_index >= 2:
+        bal = state.active_balance()
+        state.block_index = 0
+        state.current_level = 1
+        state.rev_level = 1
+        state.waiting_for_5_wins = False
         state.signal_win_streak = 0
-        state.pending_block_target_after_3_wins = min(2, state.block_index + 1)
+        state.block_wins_count = 0
+        details = _apply_rebalance_for_balance(bal)
+        await _send_bet_log(
+            app,
+            f"{E_WARN} [{game_tag}] B3 max (L{state.level_max}) lost! Stopping B3 & splitting remaining balance into 3 new blocks from B1:\n{details}",
+        )
+        return
+
+    if not state.waiting_for_5_wins:
+        state.waiting_for_5_wins = True
+        state.signal_win_streak = 0
+        state.pending_block_target_after_5_wins = min(2, state.block_index + 1)
         await _send_bet_log(
             app,
             f"{E_WARN} [{game_tag}] Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1} ({state.bet_direction}). "
-            f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} wins -> B{state.pending_block_target_after_3_wins + 1}.",
+            f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} wins -> B{state.pending_block_target_after_5_wins + 1}.",
         )
 
 
@@ -895,7 +914,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         await _send_bet_log(app, f"{E_TARGET} Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
         return
 
-    if not state.auto_bet_on or state.waiting_for_3_wins:
+    if not state.auto_bet_on or state.waiting_for_5_wins:
         return
 
     if bet_lvl < state.level_min or bet_lvl > state.level_max:
@@ -963,7 +982,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
 
 
-# --- TRX Direct Bet + Active-Signal WIN/LOSS + Sequential 1,2,3... Level & 3-Win Block Rules (typeId=13) ---
+# --- TRX Direct Bet + Active-Signal WIN/LOSS + Sequential 1,2,3... Level & 5-Win Block Rules (typeId=13) ---
 
 async def _handle_trx_channel_win(app: Application) -> None:
     open_bet = state.trx_open_bet
@@ -1110,10 +1129,10 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
         "level": bet_lvl,
     }
 
-    if state.waiting_for_3_wins:
+    if state.waiting_for_5_wins:
         await _send_bet_log(
             app,
-            f"{E_WAIT} [TRX | {state.mode} | {state.bet_direction}] \u2022 {suffix} \u2014 L{bet_lvl} | Waiting {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins -> B{state.pending_block_target_after_3_wins + 1}",
+            f"{E_WAIT} [TRX | {state.mode} | {state.bet_direction}] \u2022 {suffix} \u2014 L{bet_lvl} | Waiting {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins -> B{state.pending_block_target_after_5_wins + 1}",
         )
         return
 
@@ -1216,7 +1235,7 @@ async def _wingo_poll_loop(app: Application) -> None:
 
 
 async def _trx_signal_dispatcher_loop(app: Application) -> None:
-    print("[TRX] Direct bet dispatcher ready (Mistake 51 active-signal WIN/LOSS + 1,2,3... levels + 3-win block rules).", flush=True)
+    print("[TRX] Direct bet dispatcher ready (Mistake 51 active-signal WIN/LOSS + 1,2,3... levels + 5-win block rules).", flush=True)
     while True:
         try:
             if state.active_game != "TRX":
@@ -1515,7 +1534,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.range_label = raw
         state.level_min = l_min
         state.level_max = l_max
-        state.waiting_for_3_wins = False
+        state.waiting_for_5_wins = False
         state.signal_win_streak = 0
         _close_submenus()
         await update.message.reply_text(
@@ -1547,7 +1566,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.rev_level = 1
         state.block_index = 0
         state.block_steps = [row[:] for row in DEFAULT_BLOCK_STEPS]
-        state.waiting_for_3_wins = False
+        state.waiting_for_5_wins = False
         state.signal_win_streak = 0
         state.block_wins_count = 0
         state.net_pnl = 0.0
