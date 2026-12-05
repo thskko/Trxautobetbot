@@ -7,8 +7,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from aiohttp import web
 from telegram import (
     Bot,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     Update,
 )
@@ -20,6 +18,8 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
 
 from api_client import SixLotteryClient
 
@@ -49,6 +49,15 @@ BET_DELAY_SEC = max(0.0, float(os.getenv("BET_DELAY_SEC", "3.0")))
 TRX_WEBHOOK_SECRET = os.getenv("TRX_WEBHOOK_SECRET", "change-me-secret").strip()
 TRX_SIGNAL_MAX_AGE_SEC = float(os.getenv("TRX_SIGNAL_MAX_AGE_SEC", "45.0"))
 BALANCE_CACHE_TTL = float(os.getenv("BALANCE_CACHE_TTL", "45.0"))
+
+# Telethon Userbot Listener Config (ROCK R VIP PARADISE)
+TG_API_ID = int(os.getenv("TG_API_ID", "27943128"))
+TG_API_HASH = os.getenv("TG_API_HASH", "a4dcdb49ffb0a13a30e6060a73205").strip()
+TG_SESSION_STRING = os.getenv(
+    "TG_SESSION_STRING",
+    "1BVtsOHUBu14qUdrvm-ox9anHNYBzrgtitLj3mqvwhG-kOYN4leYMcZzX3u7ROBkqLK3vcXeQPrUdcWK6o5OFHaaOcEAW6faAPGzeQuBji6P0v5xsZ-7Q0vI4ABbyJPkVec9HHztlvdyi7jCOq5Lvw8RZF28QLyKXDtovaZvXQSejZTC8g8dcELp4cqLT9TyyN7APCHcQ-HMDRaLqzftOKP_oPzz7S93Lj0n-TpioKXXVWedgLKH_t1C-zg-AgjI9p0yHPT64d7RLSyLQyCPe4VA-lGOkRjRYL5Y33LVaoVmoslGffbDz5_rify73nLrEUzQfMJPrWxG1aJay4sMz2uvSQ67DBeg=",
+).strip()
+TRX_SOURCE_CHANNEL_ID = int(os.getenv("TRX_SOURCE_CHANNEL_ID", "-1003275175053"))
 
 TRX_SIGNAL_RE = re.compile(
     r"\btrx\b[^\d]*(\d+)\b.*?\b(big|small|b|s)\b",
@@ -141,7 +150,7 @@ class BotState:
         self.signal_on: bool = True
         self.auto_bet_on: bool = False
         self.mode: str = "VIRTUAL"
-        self.bet_direction: str = "FOLLOW"  # "FOLLOW" (အတည့်) or "REVERSE" (ပြောင်းပြန်)
+        self.bet_direction: str = "FOLLOW"
         self.mode_menu_open: bool = False
         self.range_menu_open: bool = False
 
@@ -179,6 +188,7 @@ class BotState:
         self.trx_last_handled_key: str = ""
         self.trx_pending_bet: Optional[Dict[str, Any]] = None
         self.trx_pending_signal: Optional[Dict[str, Any]] = None
+        self.telethon_connected: bool = False
 
         self.wins: int = 0
         self.losses: int = 0
@@ -632,7 +642,8 @@ async def _check_auto_rebalance_10pct(app: Application) -> None:
 def _format_info_text() -> str:
     mode_str = f"{state.mode} ({'RUN' if state.auto_bet_on else 'STOP'})"
     sig_str = f"ON ({WINGO_POLL_INTERVAL:g}s)" if state.signal_on else "OFF"
-    game_label = "TRX 1M (EXT SIGNAL)" if state.active_game == "TRX" else "WINGO 30S"
+    trx_listener_str = "Connected" if state.telethon_connected else "Offline"
+    game_label = f"TRX 1M (Listener: {trx_listener_str})" if state.active_game == "TRX" else "WINGO 30S"
     bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_pnl is None else f"{state.target_pnl:+.2f}"
     dir_label = "FOLLOW (အတည့်)" if state.bet_direction == "FOLLOW" else "REVERSE (ပြောင်းပြန်)"
@@ -704,11 +715,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             else:
                 state.rev_level = max(1, prev_rev_lvl + 1)
 
-            print(
-                f"[SIG_DEBUG] settle issue={latest_issue}({short_issue}) result={latest_bs} pred={tag} won={sig_won} rev_side={rev_side} rev_won={rev_won} rev_lvl={prev_rev_lvl}->{state.rev_level}",
-                flush=True,
-            )
-
             if sig_won:
                 await _send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}")
                 state.current_level = 1
@@ -756,13 +762,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             amt = float(pending["amount"])
             mode = pending["mode"]
             bet_dir = str(pending.get("direction", "FOLLOW")).upper()
-            bet_lvl = int(pending.get("level", 1))
             won = (side == latest_bs)
-
-            print(
-                f"[BET_DEBUG] settle issue={latest_issue}({short_issue}) result={latest_bs} side={side} dir={bet_dir} lvl={bet_lvl} amt={amt} won={won}",
-                flush=True,
-            )
 
             if won:
                 payout = round(amt * 0.96, 2)
@@ -829,11 +829,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     bet_lvl = state.active_bet_level()
     blk = state.block_index + 1
 
-    print(
-        f"[NEW_ISSUE] latest={latest_issue}({latest_bs}) -> next={next_issue}({short_next}) sig={side}{sig_lvl} bet={bet_side}{bet_lvl}({state.bet_direction}) blk=B{blk}",
-        flush=True,
-    )
-
     if next_issue != state.last_sent_signal_issue:
         state.last_sent_signal_issue = next_issue
         state.pending_signal = {
@@ -871,7 +866,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         return
 
     if BET_DELAY_SEC > 0:
-        print(f"[BET_DELAY] issue={next_issue} waiting {BET_DELAY_SEC:.1f}s after signal...", flush=True)
         await asyncio.sleep(BET_DELAY_SEC)
 
     if state.mode == "REAL":
@@ -901,8 +895,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
                 f"{E_MONEY} Amount: {amt:,} | Block {blk}",
             )
         else:
-            if "settled" in str(bet_msg).lower():
-                print(f"[BET_SKIP_SETTLED] issue={next_issue} msg={bet_msg}", flush=True)
             await _send_bet_log(
                 app,
                 f"{E_WARN} BET FAILED [WINGO 30S | REAL | {state.bet_direction}] \u2022 {short_next} (L{bet_lvl}) | Error: {bet_msg}",
@@ -948,7 +940,7 @@ def _resolve_trx_target_issue(suffix: str, items: List[Dict[str, Any]]) -> str:
         base_prefix = latest_issue[: -len(clean_suf)] if len(latest_issue) >= len(clean_suf) else ""
         candidate = f"{base_prefix}{clean_suf}"
         if int(candidate) < int(latest_issue) and base_prefix.isdigit():
-            candidate = str(int(base_prefix) + 1) + clean_suf.zfill(len(base_prefix) and 0)
+            candidate = str(int(base_prefix) + 1) + clean_suf
         return candidate
 
     return next_issue or clean_suf
@@ -1016,7 +1008,6 @@ async def _settle_trx_if_resolved(app: Application, latest_issue: str, latest_bs
             amt = float(pending["amount"])
             mode = pending["mode"]
             bet_dir = str(pending.get("direction", "FOLLOW")).upper()
-            bet_lvl = int(pending.get("level", 1))
             won = (side == latest_bs)
 
             if won:
@@ -1059,7 +1050,6 @@ async def _settle_trx_if_resolved(app: Application, latest_issue: str, latest_bs
 
 async def _handle_incoming_trx_signal(app: Application, suffix: str, raw_side: str) -> None:
     if state.active_game != "TRX":
-        print(f"[TRX_SIG_SKIP] active_game={state.active_game} (not TRX)", flush=True)
         return
 
     sig_key = f"{suffix}:{raw_side}"
@@ -1260,6 +1250,57 @@ async def _trx_poll_loop(app: Application) -> None:
         await asyncio.sleep(TRX_POLL_INTERVAL)
 
 
+async def _telethon_listener_loop() -> None:
+    if not TG_API_ID or not TG_API_HASH or not TG_SESSION_STRING:
+        print("[TELETHON] Missing TG_API_ID / TG_API_HASH / TG_SESSION_STRING; listener disabled.", flush=True)
+        return
+
+    while True:
+        tg_client: Optional[TelegramClient] = None
+        try:
+            tg_client = TelegramClient(StringSession(TG_SESSION_STRING), TG_API_ID, TG_API_HASH)
+            await tg_client.connect()
+            if not await tg_client.is_user_authorized():
+                print("[TELETHON_ERR] Session string not authorized.", flush=True)
+                state.telethon_connected = False
+                return
+
+            state.telethon_connected = True
+            print(f"[TELETHON] Listening 24/7 to channel {TRX_SOURCE_CHANNEL_ID}...", flush=True)
+
+            @tg_client.on(events.NewMessage(chats=TRX_SOURCE_CHANNEL_ID))
+            async def _on_trx_channel_msg(event: events.NewMessage.Event) -> None:
+                txt = event.raw_text or ""
+                parsed = _parse_trx_signal_text(txt)
+                if not parsed:
+                    return
+                suffix, side = parsed
+                state.trx_incoming_signal = {
+                    "issue_suffix": suffix,
+                    "side": side,
+                    "received_at": time.time(),
+                }
+                print(
+                    f"[TELETHON_RX] suffix={suffix} side={side} active_game={state.active_game}",
+                    flush=True,
+                )
+
+            await tg_client.run_until_disconnected()
+        except asyncio.CancelledError:
+            if tg_client is not None:
+                await tg_client.disconnect()
+            break
+        except Exception as exc:
+            state.telethon_connected = False
+            print(f"[TELETHON_ERR] {type(exc).__name__}: {exc} (retrying in 5s)", flush=True)
+            if tg_client is not None:
+                try:
+                    await tg_client.disconnect()
+                except Exception:
+                    pass
+            await asyncio.sleep(5.0)
+
+
 # --- Telegram Handlers ---
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1268,7 +1309,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _close_submenus()
     if update.message:
         await update.message.reply_text(
-            f"{E_ROBOT} Bot Ready (WINGO 30S / TRX 1M External Signal).",
+            f"{E_ROBOT} Bot Ready (WINGO 30S / TRX 1M 24/7 Listener).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1489,7 +1530,11 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text("Active game: WINGO 30S (TRX paused)", reply_markup=_reply_keyboard())
     elif low.startswith("trx"):
         state.active_game = "TRX"
-        await update.message.reply_text("Active game: TRX 1M External Signal (WINGO paused)", reply_markup=_reply_keyboard())
+        conn_note = "Connected" if state.telethon_connected else "Connecting..."
+        await update.message.reply_text(
+            f"Active game: TRX 1M External Signal ({conn_note} | WINGO paused)",
+            reply_markup=_reply_keyboard(),
+        )
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1538,7 +1583,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.message.reply_text(f"Signal: {'ON' if state.signal_on else 'OFF'}")
 
 
-# --- Web Server (Render port binding + health check + TRX signal webhook) ---
+# --- Web Server (Render port binding + health check + optional webhook backup) ---
 
 async def _health_handler(request: web.Request) -> web.Response:
     return web.Response(text="OK")
@@ -1574,7 +1619,6 @@ async def _trx_signal_webhook(request: web.Request) -> web.Response:
         "side": side,
         "received_at": time.time(),
     }
-    print(f"[WEBHOOK_RX] TRX suffix={suffix} side={side} active_game={state.active_game}", flush=True)
     return web.json_response({"ok": True, "suffix": suffix, "side": side, "active_game": state.active_game})
 
 
@@ -1614,6 +1658,7 @@ async def _run_all() -> None:
 
     wingo_task = asyncio.create_task(_wingo_poll_loop(app))
     trx_task = asyncio.create_task(_trx_poll_loop(app))
+    telethon_task = asyncio.create_task(_telethon_listener_loop())
 
     try:
         while True:
@@ -1621,6 +1666,7 @@ async def _run_all() -> None:
     finally:
         wingo_task.cancel()
         trx_task.cancel()
+        telethon_task.cancel()
         if app.updater:
             await app.updater.stop()
         await app.stop()
