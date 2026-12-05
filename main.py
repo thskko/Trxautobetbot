@@ -1,6 +1,7 @@
 import asyncio
 import math
 import os
+import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from aiohttp import web
@@ -43,10 +44,16 @@ E_STOP = "\u23f9"
 WINGO_TYPE_ID = 30
 TRX_TYPE_ID = 13
 WINGO_POLL_INTERVAL = float(os.getenv("WINGO_POLL_INTERVAL", os.getenv("POLL_INTERVAL", "1.0")))
-TRX_POLL_INTERVAL = float(os.getenv("TRX_POLL_INTERVAL", "15.0"))
+TRX_POLL_INTERVAL = float(os.getenv("TRX_POLL_INTERVAL", "1.0"))
 BET_DELAY_SEC = max(0.0, float(os.getenv("BET_DELAY_SEC", "3.0")))
-ENABLE_TRX_LOOP = os.getenv("ENABLE_TRX_LOOP", "0").strip().lower() in ("1", "true", "yes", "on")
+TRX_WEBHOOK_SECRET = os.getenv("TRX_WEBHOOK_SECRET", "change-me-secret").strip()
+TRX_SIGNAL_MAX_AGE_SEC = float(os.getenv("TRX_SIGNAL_MAX_AGE_SEC", "45.0"))
 BALANCE_CACHE_TTL = float(os.getenv("BALANCE_CACHE_TTL", "45.0"))
+
+TRX_SIGNAL_RE = re.compile(
+    r"\btrx\b[^\d]*(\d+)\b.*?\b(big|small|b|s)\b",
+    re.IGNORECASE | re.DOTALL,
+)
 
 DEFAULT_BLOCK_STEPS: List[List[int]] = [
     [100, 200, 400],
@@ -95,6 +102,18 @@ WINGO_SIGNAL_CHANNEL_ID = (
 )
 
 
+def _parse_trx_signal_text(text: str) -> Optional[Tuple[str, str]]:
+    if not text:
+        return None
+    m = TRX_SIGNAL_RE.search(text)
+    if not m:
+        return None
+    suffix = m.group(1).strip()
+    raw_side = m.group(2).strip().upper()
+    side = "B" if raw_side in ("B", "BIG") else "S"
+    return suffix, side
+
+
 def _compute_block_steps_from_balance(balance: float) -> List[List[int]]:
     if balance < 300:
         return [row[:] for row in DEFAULT_BLOCK_STEPS]
@@ -118,7 +137,7 @@ class BotState:
         self.client = SixLotteryClient()
         self.poll_lock = asyncio.Lock()
 
-        self.active_game: str = "WINGO"
+        self.active_game: str = "WINGO"  # "WINGO" or "TRX"
         self.signal_on: bool = True
         self.auto_bet_on: bool = False
         self.mode: str = "VIRTUAL"
@@ -153,6 +172,14 @@ class BotState:
         self.last_sent_signal_issue: str = ""
         self.pending_bet: Optional[Dict[str, Any]] = None
         self.pending_signal: Optional[Dict[str, Any]] = None
+
+        # TRX external signal & settlement state
+        self.trx_last_seen_issue: str = ""
+        self.trx_incoming_signal: Optional[Dict[str, Any]] = None
+        self.trx_last_handled_key: str = ""
+        self.trx_pending_bet: Optional[Dict[str, Any]] = None
+        self.trx_pending_signal: Optional[Dict[str, Any]] = None
+
         self.wins: int = 0
         self.losses: int = 0
 
@@ -260,7 +287,6 @@ class BotState:
         flips = sum(1 for i in range(1, len(chop_win)) if chop_win[i] != chop_win[i - 1])
         flip_rate = flips / max(1, len(chop_win) - 1)
 
-        # 1) Sub-signal A: Decay-weighted mini-replay + streak reversion
         a_b = 0.0
         a_s = 0.0
         start_a = max(2, n - 22)
@@ -295,7 +321,6 @@ class BotState:
             else:
                 a_s += rev_a
 
-        # 2) Sub-signal B: Decay-weighted single & pair digit transition (0-9)
         b_b = 0.0
         b_s = 0.0
         w1_b = 0.0
@@ -337,7 +362,6 @@ class BotState:
                 elif p2 <= 0.36:
                     b_s += 0.95
 
-        # 3) Sub-signal C: Multi-window mean-reversion balance
         c_b = 0.0
         c_s = 0.0
         w14 = seq[-14:]
@@ -354,7 +378,6 @@ class BotState:
         elif b28_ratio <= 0.38:
             c_b += 0.35
 
-        # 4) Walk-forward sub-signal hit rate (last 14 steps)
         wf_start = max(6, n - 14)
         hits = [0.0, 0.0, 0.0]
         valid_cnts = [0.0, 0.0, 0.0]
@@ -398,7 +421,6 @@ class BotState:
         b_b, b_s = b_b * m_b, b_s * m_b
         c_b, c_s = c_b * m_c, c_s * m_c
 
-        # 5) Consensus & calibrated output
         groups = [(a_b, a_s), (b_b, b_s), (c_b, c_s)]
         votes: List[str] = []
         log_odds = 0.0
@@ -487,7 +509,7 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
             resize_keyboard=True,
         )
 
-    trx_btn = "TRX [Active]" if ENABLE_TRX_LOOP else "TRX"
+    trx_btn = "TRX [Active]" if state.active_game == "TRX" else "TRX"
     wingo_btn = "WINGO [Active]" if state.active_game == "WINGO" else "WINGO"
     dir_btn = f"Sig: {state.bet_direction}"
     tgt_btn = "Target: OFF" if state.target_pnl is None else f"Target: {state.target_pnl:+.0f}"
@@ -610,7 +632,7 @@ async def _check_auto_rebalance_10pct(app: Application) -> None:
 def _format_info_text() -> str:
     mode_str = f"{state.mode} ({'RUN' if state.auto_bet_on else 'STOP'})"
     sig_str = f"ON ({WINGO_POLL_INTERVAL:g}s)" if state.signal_on else "OFF"
-    trx_str = "ON" if ENABLE_TRX_LOOP else "OFF"
+    game_label = "TRX 1M (EXT SIGNAL)" if state.active_game == "TRX" else "WINGO 30S"
     bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_pnl is None else f"{state.target_pnl:+.2f}"
     dir_label = "FOLLOW (အတည့်)" if state.bet_direction == "FOLLOW" else "REVERSE (ပြောင်းပြန်)"
@@ -633,7 +655,7 @@ def _format_info_text() -> str:
 
     return (
         f"{E_INFO} INFO (CTW + 5D-ESN)\n"
-        f"{E_GAME} Game: WINGO 30S | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str} | TRX:{trx_str}\n"
+        f"{E_GAME} Game: {game_label} | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str}\n"
         f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | B{state.block_index + 1}\n"
         f"{E_TARGET} Bet Mode: {dir_label}\n"
         f"{status_line}"
@@ -677,7 +699,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             sig_won = (sig_side == latest_bs)
             rev_won = (rev_side == latest_bs)
 
-            # Update independent reverse level on every round (even when outside range)
             if rev_won:
                 state.rev_level = 1
             else:
@@ -694,7 +715,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             else:
                 state.current_level = max(1, sig_lvl + 1)
 
-            # Track active direction win/loss for range max & 5-win recovery
             dir_won = rev_won if state.bet_direction == "REVERSE" else sig_won
             dir_prev_lvl = prev_rev_lvl if state.bet_direction == "REVERSE" else sig_lvl
 
@@ -797,7 +817,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         return
     state.last_seen_issue = latest_issue
 
-    # 1) Settle pending signal / bet first so level & block are up-to-date
     await _settle_pending_if_resolved(app, latest_issue, latest_bs)
 
     side, _, _, _, _ = state.predict_side(items)
@@ -815,7 +834,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         flush=True,
     )
 
-    # 2) Track pending signal every issue (even if channel broadcast is toggled off)
     if next_issue != state.last_sent_signal_issue:
         state.last_sent_signal_issue = next_issue
         state.pending_signal = {
@@ -852,7 +870,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         await _send_bet_log(app, f"{E_WARN} VIRTUAL balance insufficient. Auto-Bet stopped.")
         return
 
-    # 3) Wait BET_DELAY_SEC (default 3.0s) after signal before placing bet
     if BET_DELAY_SEC > 0:
         print(f"[BET_DELAY] issue={next_issue} waiting {BET_DELAY_SEC:.1f}s after signal...", flush=True)
         await asyncio.sleep(BET_DELAY_SEC)
@@ -908,10 +925,263 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
 
 
+# --- TRX External Signal & Bet Logic (typeId=13, 3.0s delay, same WinGo bet progression) ---
+
+def _resolve_trx_target_issue(suffix: str, items: List[Dict[str, Any]]) -> str:
+    clean_suf = "".join(ch for ch in str(suffix) if ch.isdigit())
+    if not items:
+        return clean_suf
+
+    latest = _pick_latest_item(items)
+    latest_issue = str(latest.get("issue", "")).strip()
+    next_issue = str(int(latest_issue) + 1) if latest_issue.isdigit() else latest_issue
+
+    if clean_suf and next_issue.endswith(clean_suf):
+        return next_issue
+
+    for row in items:
+        iss = str(row.get("issue", "")).strip()
+        if clean_suf and iss.endswith(clean_suf):
+            return iss
+
+    if clean_suf and latest_issue.isdigit():
+        base_prefix = latest_issue[: -len(clean_suf)] if len(latest_issue) >= len(clean_suf) else ""
+        candidate = f"{base_prefix}{clean_suf}"
+        if int(candidate) < int(latest_issue) and base_prefix.isdigit():
+            candidate = str(int(base_prefix) + 1) + clean_suf.zfill(len(base_prefix) and 0)
+        return candidate
+
+    return next_issue or clean_suf
+
+
+async def _settle_trx_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
+    short_issue = latest_issue[-3:]
+
+    sig_pending = state.trx_pending_signal
+    sig_won: Optional[bool] = None
+    if sig_pending:
+        p_issue = str(sig_pending.get("issue", ""))
+        if _issue_matches(p_issue, latest_issue):
+            state.trx_pending_signal = None
+            sig_side = str(sig_pending.get("side", "B")).upper()
+            sig_lvl = int(sig_pending.get("level", 1))
+            rev_side = "S" if sig_side == "B" else "B"
+            prev_rev_lvl = state.rev_level
+            sig_won = (sig_side == latest_bs)
+            rev_won = (rev_side == latest_bs)
+
+            if rev_won:
+                state.rev_level = 1
+            else:
+                state.rev_level = max(1, prev_rev_lvl + 1)
+
+            if sig_won:
+                state.current_level = 1
+            else:
+                state.current_level = max(1, sig_lvl + 1)
+
+            dir_won = rev_won if state.bet_direction == "REVERSE" else sig_won
+            dir_prev_lvl = prev_rev_lvl if state.bet_direction == "REVERSE" else sig_lvl
+
+            if dir_won:
+                if state.waiting_for_5_wins:
+                    state.signal_win_streak += 1
+                    if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+                        target_b = min(2, state.pending_block_target_after_5_wins)
+                        state.block_index = target_b
+                        state.waiting_for_5_wins = False
+                        state.signal_win_streak = 0
+                        state.block_wins_count = 0
+                        await _send_bet_log(
+                            app,
+                            f"{E_WIN} [TRX 1M] 5 {state.bet_direction} Wins reached! Advancing to B{state.block_index + 1} (Range {state.range_label}).",
+                        )
+            else:
+                if not state.waiting_for_5_wins and dir_prev_lvl >= state.level_max:
+                    state.waiting_for_5_wins = True
+                    state.signal_win_streak = 0
+                    state.pending_block_target_after_5_wins = min(2, state.block_index + 1)
+                    await _send_bet_log(
+                        app,
+                        f"{E_WARN} [TRX 1M] Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1} ({state.bet_direction}). "
+                        f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} wins -> B{state.pending_block_target_after_5_wins + 1}.",
+                    )
+
+    pending = state.trx_pending_bet
+    if pending:
+        p_bet_issue = str(pending.get("issue", ""))
+        if _issue_matches(p_bet_issue, latest_issue):
+            state.trx_pending_bet = None
+            side = str(pending["side"]).upper()
+            amt = float(pending["amount"])
+            mode = pending["mode"]
+            bet_dir = str(pending.get("direction", "FOLLOW")).upper()
+            bet_lvl = int(pending.get("level", 1))
+            won = (side == latest_bs)
+
+            if won:
+                payout = round(amt * 0.96, 2)
+                state.net_pnl = round(state.net_pnl + payout, 2)
+                state.wins += 1
+                if mode == "VIRTUAL":
+                    state.virtual_balance = round(state.virtual_balance + amt + payout, 2)
+                else:
+                    state.real_balance = round(state.real_balance + amt + payout, 2)
+                    if state.cached_real_balance is not None:
+                        state.cached_real_balance = state.real_balance
+
+                extra_note = ""
+                if state.block_index > 0:
+                    state.block_wins_count += 1
+                    if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+                        prev_b = state.block_index + 1
+                        state.block_index = 0
+                        state.block_wins_count = 0
+                        extra_note = f"\n{E_WIN} 5 Wins on B{prev_b} completed -> Returned to B1!"
+
+                await _send_bet_log(
+                    app,
+                    f"{E_WIN} WIN [TRX 1M | {mode} | {bet_dir}] \u2022 {short_issue} (Result: {latest_bs}) | +{payout:.2f}\n"
+                    f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{extra_note}",
+                )
+            else:
+                state.net_pnl = round(state.net_pnl - amt, 2)
+                state.losses += 1
+                await _send_bet_log(
+                    app,
+                    f"{E_LOSS} LOSS [TRX 1M | {mode} | {bet_dir}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
+                    f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+                )
+
+    if sig_won is not None:
+        await _check_auto_rebalance_10pct(app)
+
+
+async def _handle_incoming_trx_signal(app: Application, suffix: str, raw_side: str) -> None:
+    if state.active_game != "TRX":
+        print(f"[TRX_SIG_SKIP] active_game={state.active_game} (not TRX)", flush=True)
+        return
+
+    sig_key = f"{suffix}:{raw_side}"
+    if sig_key == state.trx_last_handled_key:
+        return
+    state.trx_last_handled_key = sig_key
+
+    sig_lvl = state.current_level
+    bet_lvl = state.active_bet_level()
+    bet_side = state.resolve_bet_side(raw_side)
+    side_word = "BIG" if bet_side == "B" else "SMALL"
+    blk = state.block_index + 1
+
+    print(
+        f"[TRX_SIGNAL] suffix={suffix} raw_side={raw_side} -> bet={bet_side}{bet_lvl}({state.bet_direction}) blk=B{blk} waiting {BET_DELAY_SEC:.1f}s...",
+        flush=True,
+    )
+
+    if BET_DELAY_SEC > 0:
+        await asyncio.sleep(BET_DELAY_SEC)
+
+    if state.active_game != "TRX":
+        return
+
+    items: List[Dict[str, Any]] = []
+    async with state.poll_lock:
+        ok, hist_items, _ = await state.client.get_history(type_id=TRX_TYPE_ID, page_no=1, page_size=20)
+        if ok and hist_items:
+            items = hist_items
+
+    target_issue = _resolve_trx_target_issue(suffix, items)
+    short_target = target_issue[-3:] if target_issue else suffix
+
+    state.trx_pending_signal = {
+        "issue": target_issue or suffix,
+        "side": raw_side,
+        "level": sig_lvl,
+    }
+
+    target_reached = (
+        state.target_pnl is not None
+        and state.net_pnl >= state.target_pnl
+        and state.auto_bet_on
+    )
+    if target_reached:
+        state.auto_bet_on = False
+        await _send_bet_log(app, f"{E_TARGET} [TRX 1M] Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
+        return
+
+    if not state.auto_bet_on or state.waiting_for_5_wins:
+        return
+
+    if bet_lvl < state.level_min or bet_lvl > state.level_max:
+        await _send_bet_log(
+            app,
+            f"{E_WAIT} [TRX 1M | {state.mode} | {state.bet_direction}] \u2022 {short_target} \u2014 L{bet_lvl} (Sig:{raw_side}{sig_lvl} -> Bet:{bet_side}{bet_lvl}) | Outside Range {state.range_label}",
+        )
+        return
+
+    amt = state.step_amount_for_level(bet_lvl)
+    if state.mode == "VIRTUAL" and state.virtual_balance < amt:
+        state.auto_bet_on = False
+        await _send_bet_log(app, f"{E_WARN} [TRX 1M] VIRTUAL balance insufficient. Auto-Bet stopped.")
+        return
+
+    if state.mode == "REAL":
+        ok_bet, bet_msg = await state.client.place_bet(
+            type_id=TRX_TYPE_ID,
+            issue_number=target_issue,
+            side=bet_side,
+            amount=amt,
+            mode="REAL",
+        )
+        if ok_bet:
+            state.real_balance = round(max(0.0, state.real_balance - amt), 2)
+            if state.cached_real_balance is not None:
+                state.cached_real_balance = state.real_balance
+            state.trx_pending_bet = {
+                "issue": target_issue,
+                "side": bet_side,
+                "signal_side": raw_side,
+                "direction": state.bet_direction,
+                "amount": amt,
+                "mode": "REAL",
+                "level": bet_lvl,
+            }
+            await _send_bet_log(
+                app,
+                f"{E_TARGET} BET [TRX 1M | REAL | {state.bet_direction}] \u2022 {short_target} \u2014 {side_word} (Sig:{raw_side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
+                f"{E_MONEY} Amount: {amt:,} | Block {blk}",
+            )
+        else:
+            await _send_bet_log(
+                app,
+                f"{E_WARN} BET FAILED [TRX 1M | REAL | {state.bet_direction}] \u2022 {short_target} (L{bet_lvl}) | Error: {bet_msg}",
+            )
+    else:
+        state.virtual_balance = round(state.virtual_balance - amt, 2)
+        state.trx_pending_bet = {
+            "issue": target_issue,
+            "side": bet_side,
+            "signal_side": raw_side,
+            "direction": state.bet_direction,
+            "amount": amt,
+            "mode": "VIRTUAL",
+            "level": bet_lvl,
+        }
+        await _send_bet_log(
+            app,
+            f"{E_TARGET} BET [TRX 1M | VIRTUAL | {state.bet_direction}] \u2022 {short_target} \u2014 {side_word} (Sig:{raw_side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
+            f"{E_MONEY} Amount: {amt:,} | Block {blk}",
+        )
+
+
 async def _wingo_poll_loop(app: Application) -> None:
-    print(f"[WINGO 30S] Poll loop started (interval={WINGO_POLL_INTERVAL}s, bet_delay={BET_DELAY_SEC}s).", flush=True)
+    print(f"[WINGO 30S] Poll loop ready (interval={WINGO_POLL_INTERVAL}s, bet_delay={BET_DELAY_SEC}s).", flush=True)
     while True:
         try:
+            if state.active_game != "WINGO":
+                await asyncio.sleep(0.5)
+                continue
+
             now = time.time()
             if now < state.rate_limit_until:
                 await asyncio.sleep(min(1.5, state.rate_limit_until - now))
@@ -938,19 +1208,55 @@ async def _wingo_poll_loop(app: Application) -> None:
         await asyncio.sleep(WINGO_POLL_INTERVAL)
 
 
-async def _trx_poll_loop() -> None:
-    if not ENABLE_TRX_LOOP:
-        print("[TRX 1M] Poll loop disabled (TRX stopped).", flush=True)
-        return
-    print(f"[TRX 1M] Poll loop started (interval={TRX_POLL_INTERVAL}s).", flush=True)
+async def _trx_poll_loop(app: Application) -> None:
+    print(f"[TRX 1M] Poll loop ready (interval={TRX_POLL_INTERVAL}s, bet_delay={BET_DELAY_SEC}s).", flush=True)
     while True:
         try:
+            if state.active_game != "TRX":
+                await asyncio.sleep(0.5)
+                continue
+
+            now = time.time()
+            if now < state.rate_limit_until:
+                await asyncio.sleep(min(1.5, state.rate_limit_until - now))
+                continue
+
             async with state.poll_lock:
-                await state.client.get_history(type_id=TRX_TYPE_ID, page_no=1, page_size=10)
+                state.last_poll_at = time.time()
+                ok, items, err = await state.client.get_history(
+                    type_id=TRX_TYPE_ID,
+                    page_no=1,
+                    page_size=20,
+                )
+
+            if ok and items:
+                latest = _pick_latest_item(items)
+                latest_issue = str(latest.get("issue", ""))
+                latest_bs = str(latest.get("bs", "")).upper()
+                if latest_issue and latest_bs in ("B", "S") and latest_issue != state.trx_last_seen_issue:
+                    state.trx_last_seen_issue = latest_issue
+                    await _settle_trx_if_resolved(app, latest_issue, latest_bs)
+
+            inc = state.trx_incoming_signal
+            if inc:
+                created_at = float(inc.get("received_at", 0.0))
+                if (time.time() - created_at) <= TRX_SIGNAL_MAX_AGE_SEC:
+                    state.trx_incoming_signal = None
+                    suffix = str(inc.get("issue_suffix", ""))
+                    raw_side = str(inc.get("side", "B")).upper()
+                    if suffix and raw_side in ("B", "S"):
+                        await _handle_incoming_trx_signal(app, suffix, raw_side)
+                else:
+                    state.trx_incoming_signal = None
+
+            if not ok and ("429" in err or "frequent" in err.lower()):
+                state.rate_limit_until = time.time() + 10.0
+
         except asyncio.CancelledError:
             break
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[TRX_POLL_ERR] {type(exc).__name__}: {exc}", flush=True)
+
         await asyncio.sleep(TRX_POLL_INTERVAL)
 
 
@@ -962,7 +1268,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _close_submenus()
     if update.message:
         await update.message.reply_text(
-            f"{E_ROBOT} WINGO 30S Bot Ready (Signals -> Signal Channel, Bets -> Bet Bot).",
+            f"{E_ROBOT} Bot Ready (WINGO 30S / TRX 1M External Signal).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1062,7 +1368,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     state.auto_bet_on = True
     if update.message:
         await update.message.reply_text(
-            f"{E_WIN} Auto-Bet STARTED ({state.mode} | {state.bet_direction} | Range {state.range_label} | B{state.block_index + 1} | L{state.active_bet_level()}).",
+            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | {state.bet_direction} | Range {state.range_label} | B{state.block_index + 1} | L{state.active_bet_level()}).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1168,6 +1474,10 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.net_pnl = 0.0
         state.wins = 0
         state.losses = 0
+        state.trx_incoming_signal = None
+        state.trx_pending_bet = None
+        state.trx_pending_signal = None
+        state.trx_last_handled_key = ""
         state.last_rebalance_balance = state.active_balance()
         await update.message.reply_text("State reset.", reply_markup=_reply_keyboard())
     elif low.startswith("target"):
@@ -1176,9 +1486,10 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(f"Target: {tgt_txt}", reply_markup=_reply_keyboard())
     elif low.startswith("wingo"):
         state.active_game = "WINGO"
-        await update.message.reply_text("Active game: WINGO 30S", reply_markup=_reply_keyboard())
+        await update.message.reply_text("Active game: WINGO 30S (TRX paused)", reply_markup=_reply_keyboard())
     elif low.startswith("trx"):
-        await update.message.reply_text("TRX is disabled.", reply_markup=_reply_keyboard())
+        state.active_game = "TRX"
+        await update.message.reply_text("Active game: TRX 1M External Signal (WINGO paused)", reply_markup=_reply_keyboard())
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1227,10 +1538,44 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.message.reply_text(f"Signal: {'ON' if state.signal_on else 'OFF'}")
 
 
-# --- Web Server (Render port binding + health check) ---
+# --- Web Server (Render port binding + health check + TRX signal webhook) ---
 
 async def _health_handler(request: web.Request) -> web.Response:
     return web.Response(text="OK")
+
+
+async def _trx_signal_webhook(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+
+    if not isinstance(body, dict):
+        return web.json_response({"ok": False, "error": "invalid payload"}, status=400)
+
+    secret = str(body.get("secret") or request.headers.get("X-Webhook-Secret") or "").strip()
+    if TRX_WEBHOOK_SECRET and secret != TRX_WEBHOOK_SECRET:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+
+    suffix = "".join(ch for ch in str(body.get("issue_suffix") or body.get("issue") or "") if ch.isdigit())
+    side = str(body.get("side") or "").strip().upper()
+    raw_text = str(body.get("raw_text") or "")
+
+    if (not suffix or side not in ("B", "S")) and raw_text:
+        parsed = _parse_trx_signal_text(raw_text)
+        if parsed:
+            suffix, side = parsed
+
+    if not suffix or side not in ("B", "S"):
+        return web.json_response({"ok": False, "error": "missing issue_suffix or side"}, status=400)
+
+    state.trx_incoming_signal = {
+        "issue_suffix": suffix,
+        "side": side,
+        "received_at": time.time(),
+    }
+    print(f"[WEBHOOK_RX] TRX suffix={suffix} side={side} active_game={state.active_game}", flush=True)
+    return web.json_response({"ok": True, "suffix": suffix, "side": side, "active_game": state.active_game})
 
 
 async def _run_all() -> None:
@@ -1255,6 +1600,7 @@ async def _run_all() -> None:
     web_app = web.Application()
     web_app.router.add_get("/", _health_handler)
     web_app.router.add_get("/health", _health_handler)
+    web_app.router.add_post("/trx-signal", _trx_signal_webhook)
     runner = web.AppRunner(web_app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)
@@ -1267,7 +1613,7 @@ async def _run_all() -> None:
         await app.updater.start_polling(drop_pending_updates=True)
 
     wingo_task = asyncio.create_task(_wingo_poll_loop(app))
-    trx_task = asyncio.create_task(_trx_poll_loop())
+    trx_task = asyncio.create_task(_trx_poll_loop(app))
 
     try:
         while True:
