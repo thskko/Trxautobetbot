@@ -126,7 +126,6 @@ def _parse_trx_signal_text(text: str) -> Optional[Tuple[str, str]]:
 def _is_trx_win_message(text: str) -> bool:
     if not text:
         return False
-    # Avoid treating a signal message that happens to contain words strangely
     if TRX_SIGNAL_RE.search(text):
         return False
     return bool(TRX_WIN_RE.search(text))
@@ -191,9 +190,9 @@ class BotState:
         self.pending_bet: Optional[Dict[str, Any]] = None
         self.pending_signal: Optional[Dict[str, Any]] = None
 
-        # TRX external signal state (direct bet via place_bet, no history poll)
-        self.trx_incoming_signal: Optional[Dict[str, Any]] = None
-        self.trx_win_event_ts: float = 0.0
+        # TRX external signal state (direct bet via place_bet, no history API)
+        self.trx_win_queue: asyncio.Queue[float] = asyncio.Queue()
+        self.trx_signal_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
         self.trx_win_seen_since_start: bool = False
         self.trx_open_bet: Optional[Dict[str, Any]] = None
         self.trx_last_handled_key: str = ""
@@ -706,7 +705,7 @@ def _pick_latest_item(items: List[Dict[str, Any]]) -> Dict[str, Any]:
     return max(items, key=_key)
 
 
-async def _apply_win_progression(app: Application, game_tag: str, label_prefix: str) -> None:
+async def _apply_win_progression(app: Application, game_tag: str) -> None:
     if state.waiting_for_3_wins:
         state.signal_win_streak += 1
         if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
@@ -770,7 +769,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             dir_prev_lvl = prev_rev_lvl if state.bet_direction == "REVERSE" else sig_lvl
 
             if dir_won:
-                await _apply_win_progression(app, "WINGO 30S", state.bet_direction)
+                await _apply_win_progression(app, "WINGO 30S")
             else:
                 await _apply_loss_progression(app, "WINGO 30S", dir_prev_lvl)
 
@@ -938,17 +937,16 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
 
 
-# --- TRX Direct Bet + Channel WIN Gate + WinGo-style Block/Level Logic (typeId=13, no history API) ---
+# --- TRX Direct Bet + Queue WIN Gate + 1,2,3... Level & 3-Win Block Rules (typeId=13) ---
 
 async def _handle_trx_channel_win(app: Application) -> None:
-    state.trx_win_event_ts = time.time()
     first_unlock = not state.trx_win_seen_since_start
     state.trx_win_seen_since_start = True
 
     if first_unlock and state.active_game == "TRX" and state.auto_bet_on:
         await _send_bet_log(
             app,
-            f"{E_WIN} [TRX] Channel WIN received! Ready to place bets on upcoming TRX signals.",
+            f"{E_WIN} [TRX] Channel WIN received! Starting normal 1, 2, 3... signal tracking on next TRX signals.",
         )
 
     open_bet = state.trx_open_bet
@@ -989,7 +987,7 @@ async def _handle_trx_channel_win(app: Application) -> None:
             f"{E_WIN} WIN [TRX | {mode} | {bet_dir}] \u2022 {suffix} (L{prev_lvl} -> L1) | +{payout:.2f}\n"
             f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{extra_note}",
         )
-        await _apply_win_progression(app, "TRX", bet_dir)
+        await _apply_win_progression(app, "TRX")
         await _check_auto_rebalance_10pct(app)
 
 
@@ -1027,7 +1025,7 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
         return
     state.trx_last_handled_key = sig_key
 
-    # Previous bet had no WIN message before a new signal arrived -> count previous bet as LOSS
+    # Previous signal had no WIN before a new signal arrived -> previous step is LOSS (+1 level)
     await _settle_previous_trx_bet_as_loss_if_any(app)
 
     if not state.trx_win_seen_since_start:
@@ -1055,7 +1053,14 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
         await _send_bet_log(app, f"{E_TARGET} [TRX] Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
         return
 
-    if not state.auto_bet_on or state.waiting_for_3_wins:
+    if not state.auto_bet_on:
+        return
+
+    if state.waiting_for_3_wins:
+        await _send_bet_log(
+            app,
+            f"{E_WAIT} [TRX | {state.mode} | {state.bet_direction}] \u2022 {suffix} \u2014 L{bet_lvl} | Waiting {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins -> B{state.pending_block_target_after_3_wins + 1}",
+        )
         return
 
     if bet_lvl < state.level_min or bet_lvl > state.level_max:
@@ -1154,20 +1159,19 @@ async def _wingo_poll_loop(app: Application) -> None:
 
 
 async def _trx_signal_dispatcher_loop(app: Application) -> None:
-    print("[TRX] Direct bet dispatcher ready (no history API, WIN gate + 3-win block rules).", flush=True)
+    print("[TRX] Direct bet dispatcher ready (queue-based WIN gate + 1,2,3... levels + 3-win block rules).", flush=True)
     while True:
         try:
             if state.active_game != "TRX":
                 await asyncio.sleep(0.5)
                 continue
 
-            if state.trx_win_event_ts > 0:
-                state.trx_win_event_ts = 0.0
+            while not state.trx_win_queue.empty():
+                _ = state.trx_win_queue.get_nowait()
                 await _handle_trx_channel_win(app)
 
-            inc = state.trx_incoming_signal
-            if inc:
-                state.trx_incoming_signal = None
+            while not state.trx_signal_queue.empty():
+                inc = state.trx_signal_queue.get_nowait()
                 created_at = float(inc.get("received_at", 0.0))
                 if (time.time() - created_at) <= TRX_SIGNAL_MAX_AGE_SEC:
                     suffix = str(inc.get("issue_suffix", ""))
@@ -1180,7 +1184,7 @@ async def _trx_signal_dispatcher_loop(app: Application) -> None:
         except Exception as exc:
             print(f"[TRX_DISPATCH_ERR] {type(exc).__name__}: {exc}", flush=True)
 
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.05)
 
 
 async def _telethon_listener_loop() -> None:
@@ -1205,21 +1209,21 @@ async def _telethon_listener_loop() -> None:
             async def _on_trx_channel_msg(event: events.NewMessage.Event) -> None:
                 txt = event.raw_text or ""
                 if _is_trx_win_message(txt):
-                    state.trx_win_event_ts = time.time()
-                    print(f"[TELETHON_WIN] Channel WIN detected in {TRX_SOURCE_CHANNEL_ID}", flush=True)
+                    state.trx_win_queue.put_nowait(time.time())
+                    print(f"[TELETHON_WIN] Channel WIN queued in {TRX_SOURCE_CHANNEL_ID}", flush=True)
                     return
 
                 parsed = _parse_trx_signal_text(txt)
                 if not parsed:
                     return
                 suffix, side = parsed
-                state.trx_incoming_signal = {
+                state.trx_signal_queue.put_nowait({
                     "issue_suffix": suffix,
                     "side": side,
                     "received_at": time.time(),
-                }
+                })
                 print(
-                    f"[TELETHON_RX] suffix={suffix} side={side} active_game={state.active_game}",
+                    f"[TELETHON_RX] queued suffix={suffix} side={side} active_game={state.active_game}",
                     flush=True,
                 )
 
@@ -1345,10 +1349,13 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.auto_bet_on = True
+    state.current_level = 1
+    state.rev_level = 1
     if state.active_game == "TRX":
         state.trx_win_seen_since_start = False
         state.trx_open_bet = None
-        extra = " (Waiting for 1 channel WIN message before betting)"
+        state.trx_last_handled_key = ""
+        extra = " (Waiting for 1 channel WIN message before starting 1,2,3... tracking)"
     else:
         extra = ""
     if update.message:
@@ -1459,8 +1466,6 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.net_pnl = 0.0
         state.wins = 0
         state.losses = 0
-        state.trx_incoming_signal = None
-        state.trx_win_event_ts = 0.0
         state.trx_win_seen_since_start = False
         state.trx_open_bet = None
         state.trx_last_handled_key = ""
@@ -1519,9 +1524,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.message.reply_text(f"Signal Bet Mode: {state.bet_direction}", reply_markup=_reply_keyboard())
     elif data == "cmd_toggle_autobet":
         state.auto_bet_on = not state.auto_bet_on
-        if state.auto_bet_on and state.active_game == "TRX":
-            state.trx_win_seen_since_start = False
-            state.trx_open_bet = None
+        if state.auto_bet_on:
+            state.current_level = 1
+            state.rev_level = 1
+            if state.active_game == "TRX":
+                state.trx_win_seen_since_start = False
+                state.trx_open_bet = None
+                state.trx_last_handled_key = ""
         await query.message.reply_text(
             f"Auto-Bet: {'RUN' if state.auto_bet_on else 'STOP'}",
             reply_markup=_reply_keyboard(),
@@ -1554,7 +1563,7 @@ async def _trx_signal_webhook(request: web.Request) -> web.Response:
     raw_text = str(body.get("raw_text") or "")
 
     if kind == "win" or (raw_text and _is_trx_win_message(raw_text)):
-        state.trx_win_event_ts = time.time()
+        state.trx_win_queue.put_nowait(time.time())
         return web.json_response({"ok": True, "event": "win", "active_game": state.active_game})
 
     suffix = "".join(ch for ch in str(body.get("issue_suffix") or body.get("issue") or "") if ch.isdigit())
@@ -1568,11 +1577,11 @@ async def _trx_signal_webhook(request: web.Request) -> web.Response:
     if not suffix or side not in ("B", "S"):
         return web.json_response({"ok": False, "error": "missing issue_suffix or side"}, status=400)
 
-    state.trx_incoming_signal = {
+    state.trx_signal_queue.put_nowait({
         "issue_suffix": suffix,
         "side": side,
         "received_at": time.time(),
-    }
+    })
     return web.json_response({"ok": True, "suffix": suffix, "side": side, "active_game": state.active_game})
 
 
