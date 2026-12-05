@@ -64,7 +64,7 @@ TRX_SIGNAL_RE = re.compile(
     r"\btrx\b[^\d]*(\d+)\b.*?\b(big|small|b|s)\b",
     re.IGNORECASE | re.DOTALL,
 )
-TRX_WIN_RE = re.compile(r"\bwin\b|", re.IGNORECASE)
+TRX_WIN_RE = re.compile(r"\bwin\b|🏅", re.IGNORECASE)
 
 DEFAULT_BLOCK_STEPS: List[List[int]] = [
     [100, 200, 400],
@@ -149,6 +149,12 @@ def _is_trx_win_message(text: str) -> bool:
     return bool(TRX_WIN_RE.search(text))
 
 
+def _is_trx_waiting_message(text: str) -> bool:
+    if not text:
+        return False
+    return "waiting for best signals" in text.lower()
+
+
 def _compute_block_steps_from_balance(balance: float) -> List[List[int]]:
     if balance < 300:
         return [row[:] for row in DEFAULT_BLOCK_STEPS]
@@ -210,6 +216,7 @@ class BotState:
 
         # TRX external signal state (direct bet via place_bet, no history API)
         self.trx_win_queue: asyncio.Queue[float] = asyncio.Queue()
+        self.trx_loss_queue: asyncio.Queue[float] = asyncio.Queue()
         self.trx_signal_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
         self.trx_has_active_signal: bool = False
         self.trx_last_signal_num: Optional[int] = None
@@ -956,13 +963,9 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
 
 
-# --- TRX Direct Bet + Active-Signal WIN + Sequential 1,2,3... Level & 3-Win Block Rules (typeId=13) ---
+# --- TRX Direct Bet + Active-Signal WIN/LOSS + Sequential 1,2,3... Level & 3-Win Block Rules (typeId=13) ---
 
 async def _handle_trx_channel_win(app: Application) -> None:
-    if not state.trx_has_active_signal:
-        return
-
-    state.trx_has_active_signal = False
     open_bet = state.trx_open_bet
     open_step = state.trx_open_step
     state.trx_open_bet = None
@@ -1045,9 +1048,14 @@ async def _settle_previous_trx_step_as_loss_if_any(app: Application) -> None:
         await _apply_loss_progression(app, "TRX", prev_lvl)
     elif open_step:
         prev_lvl = int(open_step.get("level", state.active_bet_level()))
+        suffix = str(open_step.get("suffix", "-"))
         next_lvl = max(1, prev_lvl + 1)
         state.current_level = next_lvl
         state.rev_level = next_lvl
+        await _send_bet_log(
+            app,
+            f"{E_LOSS} LOSS [TRX | {state.mode} | {state.bet_direction}] \u2022 {suffix} (L{prev_lvl} -> L{next_lvl})",
+        )
         await _apply_loss_progression(app, "TRX", prev_lvl)
 
 
@@ -1059,9 +1067,6 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
     if sig_key == state.trx_last_handled_key:
         return
     state.trx_last_handled_key = sig_key
-
-    # Previous signal had no WIN before a new signal arrived -> previous step advances level by +1
-    await _settle_previous_trx_step_as_loss_if_any(app)
 
     # Signal မထွက်ဘဲ ကျော်သွားသော round များကို silent skip မှတ်တမ်းတင်ခြင်း (level မပြောင်း)
     cur_num = int(suffix) if suffix.isdigit() else None
@@ -1098,7 +1103,7 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
     if not state.auto_bet_on:
         return
 
-    # Mark this signal step as active so WIN applies to this signal (or next signal without WIN advances +1)
+    # Mark this signal step as active so WIN applies to this signal (or Waiting/next signal marks LOSS +1)
     state.trx_open_step = {
         "suffix": suffix,
         "side": bet_side,
@@ -1211,7 +1216,7 @@ async def _wingo_poll_loop(app: Application) -> None:
 
 
 async def _trx_signal_dispatcher_loop(app: Application) -> None:
-    print("[TRX] Direct bet dispatcher ready (Mistake 51 active-signal WIN + 1,2,3... levels + 3-win block rules).", flush=True)
+    print("[TRX] Direct bet dispatcher ready (Mistake 51 active-signal WIN/LOSS + 1,2,3... levels + 3-win block rules).", flush=True)
     while True:
         try:
             if state.active_game != "TRX":
@@ -1221,6 +1226,10 @@ async def _trx_signal_dispatcher_loop(app: Application) -> None:
             while not state.trx_win_queue.empty():
                 _ = state.trx_win_queue.get_nowait()
                 await _handle_trx_channel_win(app)
+
+            while not state.trx_loss_queue.empty():
+                _ = state.trx_loss_queue.get_nowait()
+                await _settle_previous_trx_step_as_loss_if_any(app)
 
             while not state.trx_signal_queue.empty():
                 inc = state.trx_signal_queue.get_nowait()
@@ -1270,8 +1279,15 @@ async def _telethon_listener_loop() -> None:
                     return
 
                 txt = event.raw_text or ""
+                if not txt.strip():
+                    return
+
+                # Signal အသစ်တက်လာရင် WIN မပါဘဲ ကျော်သွားခဲ့တဲ့ ရှေ့ signal ရှိရင် LOSS (+1 level) တွက်မယ်
                 parsed = _parse_trx_signal_text(txt)
                 if parsed:
+                    if state.trx_has_active_signal:
+                        state.trx_has_active_signal = False
+                        state.trx_loss_queue.put_nowait(time.time())
                     suffix, side = parsed
                     state.trx_has_active_signal = True
                     state.trx_signal_queue.put_nowait({
@@ -1285,9 +1301,19 @@ async def _telethon_listener_loop() -> None:
                     )
                     return
 
+                # "Waiting For Best Signals" တက်လာရင် active signal ရှိနေခဲ့ရင် LOSS (+1 level) တွက်ပြီး window ပိတ်မယ်
+                if _is_trx_waiting_message(txt):
+                    if state.trx_has_active_signal:
+                        state.trx_has_active_signal = False
+                        state.trx_loss_queue.put_nowait(time.time())
+                        print(f"[TELETHON_WAIT] topic={topic_id} active signal closed as LOSS on Waiting message.", flush=True)
+                    return
+
+                # Active signal ရှိနေချိန်မှာ တက်လာတဲ့ WIN ကိုသာ ၁ ကြိမ် ယူပြီး active signal ကို ပိတ်မယ်
                 if _is_trx_win_message(txt) and state.trx_has_active_signal:
+                    state.trx_has_active_signal = False
                     state.trx_win_queue.put_nowait(time.time())
-                    print(f"[TELETHON_WIN] topic={topic_id} active-signal WIN queued in {TRX_SOURCE_CHANNEL_ID}", flush=True)
+                    print(f"[TELETHON_WIN] topic={topic_id} active-signal WIN queued (window closed).", flush=True)
 
             await tg_client.run_until_disconnected()
         except asyncio.CancelledError:
@@ -1629,8 +1655,15 @@ async def _trx_signal_webhook(request: web.Request) -> web.Response:
 
     if kind == "win" or (raw_text and _is_trx_win_message(raw_text)):
         if state.trx_has_active_signal:
+            state.trx_has_active_signal = False
             state.trx_win_queue.put_nowait(time.time())
         return web.json_response({"ok": True, "event": "win", "active_game": state.active_game})
+
+    if raw_text and _is_trx_waiting_message(raw_text):
+        if state.trx_has_active_signal:
+            state.trx_has_active_signal = False
+            state.trx_loss_queue.put_nowait(time.time())
+        return web.json_response({"ok": True, "event": "waiting_loss", "active_game": state.active_game})
 
     suffix = "".join(ch for ch in str(body.get("issue_suffix") or body.get("issue") or "") if ch.isdigit())
     side = str(body.get("side") or "").strip().upper()
@@ -1643,6 +1676,8 @@ async def _trx_signal_webhook(request: web.Request) -> web.Response:
     if not suffix or side not in ("B", "S"):
         return web.json_response({"ok": False, "error": "missing issue_suffix or side"}, status=400)
 
+    if state.trx_has_active_signal:
+        state.trx_loss_queue.put_nowait(time.time())
     state.trx_has_active_signal = True
     state.trx_signal_queue.put_nowait({
         "issue_suffix": suffix,
