@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Awaitable
 
+from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
@@ -14,8 +15,16 @@ TRX_SOURCE_CHANNEL_ID = int(os.getenv("TRX_SOURCE_CHANNEL_ID", "-1003275175053")
 TRX_TARGET_TOPIC_ID = int(os.getenv("TRX_TARGET_TOPIC_ID", "886107"))  # Mistake 51 Area V2.0
 
 TG_API_ID = int(os.getenv("TG_API_ID", "27943128"))
-TG_API_HASH = os.getenv("TG_API_HASH", "a4dcdb49ffb0a13a30e6060a73205")
-TG_SESSION_STRING = os.getenv("TG_SESSION_STRING", "")
+TG_API_HASH = os.getenv("TG_API_HASH") or "a4dcdb49ffb0a13a30e6060a73205"
+
+DEFAULT_TG_SESSION_STRING = (
+    "1BVtsOHUBu14qUdrvm-ox9anHNYBzrgtitLj3mqvwhG-kOYN4leYMcZzX3u7ROBkqLK3vcXe"
+    "QPrUdcWK6o5OFHaaOcEAW6faAPGzeQuBji6P0v5xsZ-7Q0vI4ABbyJPkVec9HHztlvdyi7jCOq5"
+    "Lvw8RZF28QLyKXDtovaZvXQSejZTC8g8dcELp4cqLT9TyyN7APCHcQ-HMDRaLqzftOKP_oPzz7"
+    "S93Lj0n-TpioKXXVWedgLKH_t1C-zg-AgjI9p0yHPT64d7RLSyLQyCPe4VA-lGOkRjRYL5Y33L"
+    "VaoVmoslGffbDz5_rify73nLrEUzQfMJPrWxG1aJay4sMz2uvSQ67DBeg="
+)
+TG_SESSION_STRING = (os.getenv("TG_SESSION_STRING") or DEFAULT_TG_SESSION_STRING).strip()
 
 # Direct Bet Settings (typeId=13)
 TRX_TYPE_ID = 13
@@ -106,7 +115,7 @@ def is_win_message(text: str) -> bool:
     if is_signal_message(text):
         return False
     low = text.lower()
-    return ("win" in low) or ("" in text)
+    return ("win" in low) or ("🏅" in text)
 
 
 def parse_trx_signal(payload: dict[str, Any]) -> ParsedTrxSignal | None:
@@ -150,7 +159,29 @@ def default_calc_stake(level: int, block: int) -> float:
 
 
 # ==============================================================================
-# 4. TELETHON LISTENER (NO HISTORY POLLING, MISTAKE 51 AREA ONLY)
+# 4. RENDER WEB PORT SERVER
+# ==============================================================================
+async def start_health_server() -> web.AppRunner:
+    """Render Web Service port scan timeout မဖြစ်စေရန် $PORT ပေါ်တွင် listen လုပ်သည်။"""
+    app = web.Application()
+
+    async def _health(request: web.Request) -> web.Response:
+        return web.Response(text="OK")
+
+    app.router.add_get("/", _health)
+    app.router.add_get("/health", _health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"[WEB] Health server listening on port {port}", flush=True)
+    return runner
+
+
+# ==============================================================================
+# 5. TELETHON LISTENER (NO HISTORY POLLING, MISTAKE 51 AREA ONLY)
 # ==============================================================================
 async def run_telethon_listener(
     loop: asyncio.AbstractEventLoop,
@@ -203,7 +234,6 @@ async def run_telethon_listener(
             if event.id in state.seen_win_msg_ids:
                 return
             if not state.has_active_signal:
-                # Waiting / recovery / orphan WIN များကို ကျော်မည်
                 return
 
             state.seen_win_msg_ids.add(event.id)
@@ -239,7 +269,7 @@ async def run_telethon_listener(
 
 
 # ==============================================================================
-# 5. QUEUE CONSUMERS & PROGRESSION ENGINE
+# 6. QUEUE CONSUMERS & PROGRESSION ENGINE
 # ==============================================================================
 async def consume_trx_signals(
     place_direct_bet_fn: Callable[[int, str, float, int, int], Awaitable[dict[str, Any]]],
@@ -247,13 +277,6 @@ async def consume_trx_signals(
     calc_stake_fn: Callable[[int, int], float] = default_calc_stake,
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """
-    Signal queue consumer:
-    - ကြားထဲတွင် signal မထွက်သော round များကို silent skip လုပ်ပြီး level ကို မဖျက်ဘဲ ထိန်းသည်။
-    - Signal ထွက်တိုင်း level ကို sequential (1 -> 2 -> 3 -> 4...) တက်သည်။
-    - Range limit ကြောင့် bet မထည့်ဖြစ်လျှင်လည်း level ကို ဆက်တက်သည်။
-    - Bet ထည့်ရမည့် signal ဖြစ်လျှင် TRX_BET_DELAY_SEC စောင့်ပြီး typeId=13 direct bet တင်သည်။
-    """
     print("[TRX_SIGNAL_CONSUMER] Started.", flush=True)
 
     while True:
@@ -302,12 +325,11 @@ async def consume_trx_signals(
             state.active_signal_bet_placed = False
             state.active_signal_amount = 0.0
 
-            # Range check (range ကျော်လျှင် skip လုပ်သော်လည်း level သည် အထက်တွင် တက်ပြီးသားဖြစ်သည်)
             if not is_within_range(current_level):
                 state.total_skipped += 1
                 msg = (
-                    f" SKIP [TRX | typeId={TRX_TYPE_ID}]  {sig.period or '-'}  {sig.side} "
-                    f"(Out of Range @ L{current_level}  Next L{state.level}) | Block {state.block}"
+                    f"⏭️ SKIP [TRX | typeId={TRX_TYPE_ID}] • {sig.period or '-'} — {sig.side} "
+                    f"(Out of Range @ L{current_level} → Next L{state.level}) | Block {state.block}"
                 )
                 print(f"[TRX_RANGE_SKIP] {msg}", flush=True)
                 await notify_fn(msg)
@@ -333,12 +355,12 @@ async def consume_trx_signals(
 
             if placed:
                 msg = (
-                    f" BET [TRX | typeId={TRX_TYPE_ID}]  {sig.period or '-'}  {sig.side} "
-                    f"(L{current_level}) |  {stake:,.0f} | Block {state.block}"
+                    f"🎯 BET [TRX | typeId={TRX_TYPE_ID}] • {sig.period or '-'} — {sig.side} "
+                    f"(L{current_level}) | 💰 {stake:,.0f} | Block {state.block}"
                 )
             else:
                 msg = (
-                    f" BET FAILED [TRX | typeId={TRX_TYPE_ID}]  {sig.period or '-'}  {sig.side} "
+                    f"⚠️ BET FAILED [TRX | typeId={TRX_TYPE_ID}] • {sig.period or '-'} — {sig.side} "
                     f"(L{current_level}) | Reason: {bet_res.get('error', 'unknown')}"
                 )
 
@@ -355,12 +377,6 @@ async def consume_trx_wins(
     notify_fn: Callable[[str], Awaitable[None]],
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """
-    Win queue consumer:
-    - Signal အောက်မှ တက်လာသော WIN ကို လက်ခံပြီး win ဖြစ်ခဲ့သည့် level (ဥပမာ L4) ကို မှတ်တမ်းတင်သည်။
-    - Level ကို L1 သို့ reset ချသည်။
-    - 3-wins rule အရ block_wins == TRX_WINS_PER_BLOCK (3) ပြည့်လျှင် block တက်ပြီး block_wins ကို 0 ပြန်ချသည်။
-    """
     print("[TRX_WIN_CONSUMER] Started.", flush=True)
 
     while True:
@@ -373,13 +389,15 @@ async def consume_trx_wins(
             continue
 
         try:
-            win_level = state.active_signal_level if state.active_signal_level is not None else max(1, state.level - 1)
+            win_level = (
+                state.active_signal_level
+                if state.active_signal_level is not None
+                else max(1, state.level - 1)
+            )
             win_period = state.active_signal_period
 
             state.total_wins += 1
             state.block_wins += 1
-
-            # WIN ဖြစ်ပြီးနောက် level ကို L1 ပြန်ချခြင်း
             state.level = 1
 
             block_advanced = False
@@ -388,7 +406,6 @@ async def consume_trx_wins(
                 state.block_wins = 0
                 block_advanced = True
 
-            # Active signal state ကို ရှင်းလင်းခြင်း
             state.has_active_signal = False
             state.active_signal_level = None
             state.active_signal_period = None
@@ -396,9 +413,13 @@ async def consume_trx_wins(
             state.active_signal_bet_placed = False
             state.active_signal_amount = 0.0
 
-            block_note = f"  Block {state.block}!" if block_advanced else f" (Block {state.block}: {state.block_wins}/{TRX_WINS_PER_BLOCK} wins)"
+            block_note = (
+                f" → Block {state.block}!"
+                if block_advanced
+                else f" (Block {state.block}: {state.block_wins}/{TRX_WINS_PER_BLOCK} wins)"
+            )
             msg = (
-                f" WIN [TRX | typeId={TRX_TYPE_ID}]  {win_period or '-'} "
+                f"✅ WIN [TRX | typeId={TRX_TYPE_ID}] • {win_period or '-'} "
                 f"(L{win_level} -> L1){block_note}"
             )
             print(f"[TRX_WIN] {msg}", flush=True)
@@ -411,7 +432,7 @@ async def consume_trx_wins(
 
 
 # ==============================================================================
-# 6. DEFAULT HOOKS & MAIN ENTRYPOINT
+# 7. DEFAULT HOOKS & MAIN ENTRYPOINT
 # ==============================================================================
 async def default_place_direct_bet(
     type_id: int,
@@ -420,9 +441,6 @@ async def default_place_direct_bet(
     level: int,
     block: int,
 ) -> dict[str, Any]:
-    """
-    လက်ရှိ project ထဲက direct betting API caller (typeId=13) ဖြင့် အစားထိုးပါ။
-    """
     print(
         f"[DIRECT_BET_CALL] typeId={type_id} side={side} amount={amount} level=L{level} block={block}",
         flush=True,
@@ -431,15 +449,13 @@ async def default_place_direct_bet(
 
 
 async def default_notify(message: str) -> None:
-    """
-    လိုအပ်ပါက Telegram bot send_message ဖြင့် ချိတ်ဆက်ပါ။
-    """
     print(f"[NOTIFY] {message}", flush=True)
 
 
 async def main() -> None:
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
+    runner = await start_health_server()
 
     tasks = [
         asyncio.create_task(run_telethon_listener(loop, stop_event)),
@@ -462,10 +478,13 @@ async def main() -> None:
     try:
         await asyncio.gather(*tasks)
     except asyncio.CancelledError:
+        pass
+    finally:
         stop_event.set()
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
