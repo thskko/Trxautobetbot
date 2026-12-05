@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -47,6 +48,44 @@ def _extract_issue(row: Dict[str, Any]) -> str:
         if v is not None and str(v).strip():
             return str(v).strip()
     return ""
+
+
+def _build_trx_1min_full_issue(suffix_str: str) -> str:
+    clean = "".join(ch for ch in str(suffix_str or "") if ch.isdigit())
+    if not clean:
+        return ""
+    if len(clean) >= 15:
+        return clean
+
+    now_utc = datetime.now(timezone.utc)
+    est_round = now_utc.hour * 60 + now_utc.minute + 1  # 1..1440
+
+    if len(clean) == 4:
+        round_num = int(clean)
+        date_dt = now_utc
+        if round_num > 1380 and est_round < 60:
+            date_dt = now_utc - timedelta(days=1)
+        elif round_num < 60 and est_round > 1380:
+            date_dt = now_utc + timedelta(days=1)
+        return f"{date_dt.strftime('%Y%m%d')}10301{round_num:04d}"
+
+    suf_val = int(clean[-3:])
+    best_round = est_round
+    best_diff = 999999
+    best_date = now_utc
+
+    for day_offset in (-1, 0, 1):
+        cand_date = now_utc + timedelta(days=day_offset)
+        for thousands in (0, 1000):
+            cand_round = thousands + suf_val
+            if 1 <= cand_round <= 1440:
+                diff = abs((day_offset * 1440 + cand_round) - est_round)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_round = cand_round
+                    best_date = cand_date
+
+    return f"{best_date.strftime('%Y%m%d')}10301{best_round:04d}"
 
 
 def _build_sorted_sign_obj(raw_payload: Dict[str, Any], language: int = 7) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -384,38 +423,6 @@ class SixLotteryClient:
         _, items, _ = await self.get_history(type_id=type_id, page_no=1, page_size=page_size)
         return items
 
-    async def _resolve_full_issue_number(self, type_id: int, issue_number: str) -> str:
-        raw_issue = str(issue_number or "").strip()
-        if not raw_issue or len(raw_issue) > 6 or not raw_issue.isdigit():
-            return raw_issue
-
-        ok, items, _ = await self.get_history(type_id=int(type_id), page_no=1, page_size=10)
-        if not ok or not items:
-            return raw_issue
-
-        suffix_len = len(raw_issue)
-        candidates: List[str] = []
-        for item in items:
-            iss = str(item.get("issue") or "").strip()
-            if iss.isdigit() and len(iss) > suffix_len and iss.endswith(raw_issue):
-                candidates.append(iss)
-
-        if candidates:
-            latest_matched = max(candidates, key=lambda s: int(s))
-            prefix = latest_matched[:-suffix_len]
-            return f"{prefix}{raw_issue}"
-
-        latest_all = max(
-            (str(item.get("issue") or "").strip() for item in items if str(item.get("issue") or "").strip().isdigit()),
-            key=lambda s: int(s),
-            default="",
-        )
-        if latest_all and len(latest_all) > suffix_len:
-            prefix = latest_all[:-suffix_len]
-            return f"{prefix}{raw_issue}"
-
-        return raw_issue
-
     async def get_balance(self, _retry: bool = False) -> Tuple[bool, float, str]:
         if not self.token and self.username and self.password:
             await self.ensure_authenticated(force=True)
@@ -456,7 +463,11 @@ class SixLotteryClient:
             if not ok_auth:
                 return False, self.last_error or "Not authenticated"
 
-        resolved_issue = await self._resolve_full_issue_number(type_id=int(type_id), issue_number=str(issue_number))
+        resolved_issue = (
+            _build_trx_1min_full_issue(issue_number)
+            if int(type_id) == 13
+            else str(issue_number).strip()
+        )
         total_amount = max(1, int(amount))
         base_unit = 100
         if total_amount % base_unit == 0:
