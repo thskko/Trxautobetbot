@@ -195,6 +195,7 @@ class BotState:
         self.trx_signal_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
         self.trx_win_seen_since_start: bool = False
         self.trx_open_bet: Optional[Dict[str, Any]] = None
+        self.trx_open_step: Optional[Dict[str, Any]] = None
         self.trx_last_handled_key: str = ""
         self.telethon_connected: bool = False
 
@@ -950,8 +951,11 @@ async def _handle_trx_channel_win(app: Application) -> None:
         )
 
     open_bet = state.trx_open_bet
+    open_step = state.trx_open_step
+    state.trx_open_bet = None
+    state.trx_open_step = None
+
     if open_bet:
-        state.trx_open_bet = None
         amt = float(open_bet["amount"])
         mode = str(open_bet["mode"])
         bet_dir = str(open_bet["direction"])
@@ -989,31 +993,43 @@ async def _handle_trx_channel_win(app: Application) -> None:
         )
         await _apply_win_progression(app, "TRX")
         await _check_auto_rebalance_10pct(app)
+    elif open_step:
+        state.current_level = 1
+        state.rev_level = 1
+        await _apply_win_progression(app, "TRX")
 
 
-async def _settle_previous_trx_bet_as_loss_if_any(app: Application) -> None:
+async def _settle_previous_trx_step_as_loss_if_any(app: Application) -> None:
     open_bet = state.trx_open_bet
-    if not open_bet:
-        return
+    open_step = state.trx_open_step
     state.trx_open_bet = None
-    amt = float(open_bet["amount"])
-    mode = str(open_bet["mode"])
-    bet_dir = str(open_bet["direction"])
-    suffix = str(open_bet["suffix"])
-    prev_lvl = int(open_bet["level"])
+    state.trx_open_step = None
 
-    state.net_pnl = round(state.net_pnl - amt, 2)
-    state.losses += 1
-    next_lvl = max(1, prev_lvl + 1)
-    state.current_level = next_lvl
-    state.rev_level = next_lvl
+    if open_bet:
+        amt = float(open_bet["amount"])
+        mode = str(open_bet["mode"])
+        bet_dir = str(open_bet["direction"])
+        suffix = str(open_bet["suffix"])
+        prev_lvl = int(open_bet["level"])
 
-    await _send_bet_log(
-        app,
-        f"{E_LOSS} LOSS [TRX | {mode} | {bet_dir}] \u2022 {suffix} (L{prev_lvl} -> L{next_lvl}) | -{amt:.2f}\n"
-        f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
-    )
-    await _apply_loss_progression(app, "TRX", prev_lvl)
+        state.net_pnl = round(state.net_pnl - amt, 2)
+        state.losses += 1
+        next_lvl = max(1, prev_lvl + 1)
+        state.current_level = next_lvl
+        state.rev_level = next_lvl
+
+        await _send_bet_log(
+            app,
+            f"{E_LOSS} LOSS [TRX | {mode} | {bet_dir}] \u2022 {suffix} (L{prev_lvl} -> L{next_lvl}) | -{amt:.2f}\n"
+            f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+        )
+        await _apply_loss_progression(app, "TRX", prev_lvl)
+    elif open_step:
+        prev_lvl = int(open_step.get("level", state.active_bet_level()))
+        next_lvl = max(1, prev_lvl + 1)
+        state.current_level = next_lvl
+        state.rev_level = next_lvl
+        await _apply_loss_progression(app, "TRX", prev_lvl)
 
 
 async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) -> None:
@@ -1026,7 +1042,7 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
     state.trx_last_handled_key = sig_key
 
     # Previous signal had no WIN before a new signal arrived -> previous step is LOSS (+1 level)
-    await _settle_previous_trx_bet_as_loss_if_any(app)
+    await _settle_previous_trx_step_as_loss_if_any(app)
 
     if not state.trx_win_seen_since_start:
         print(f"[TRX_WAIT_WIN] suffix={suffix} side={raw_side} waiting for 1 channel WIN message.", flush=True)
@@ -1055,6 +1071,13 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
 
     if not state.auto_bet_on:
         return
+
+    # Mark this signal step as active so if next signal arrives without WIN, level advances by +1
+    state.trx_open_step = {
+        "suffix": suffix,
+        "side": bet_side,
+        "level": bet_lvl,
+    }
 
     if state.waiting_for_3_wins:
         await _send_bet_log(
@@ -1354,6 +1377,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if state.active_game == "TRX":
         state.trx_win_seen_since_start = False
         state.trx_open_bet = None
+        state.trx_open_step = None
         state.trx_last_handled_key = ""
         extra = " (Waiting for 1 channel WIN message before starting 1,2,3... tracking)"
     else:
@@ -1468,6 +1492,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.losses = 0
         state.trx_win_seen_since_start = False
         state.trx_open_bet = None
+        state.trx_open_step = None
         state.trx_last_handled_key = ""
         state.last_rebalance_balance = state.active_balance()
         await update.message.reply_text("State reset.", reply_markup=_reply_keyboard())
@@ -1530,6 +1555,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if state.active_game == "TRX":
                 state.trx_win_seen_since_start = False
                 state.trx_open_bet = None
+                state.trx_open_step = None
                 state.trx_last_handled_key = ""
         await query.message.reply_text(
             f"Auto-Bet: {'RUN' if state.auto_bet_on else 'STOP'}",
