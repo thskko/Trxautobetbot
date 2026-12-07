@@ -62,7 +62,7 @@ if DEFAULT_MODE not in ("REAL", "VIRTUAL"):
 BOT_USERNAME = (os.getenv("BOT_USERNAME", "") or "").strip()
 BOT_PASSWORD = (os.getenv("BOT_PASSWORD", "") or "").strip()
 
-# Telethon Userbot Listener Config (ROCK R VIP PARADISE -> Mistake 51 Area V2.0)
+# Telethon Userbot Listener Config (ROCK STAR VIP PARADISE -> Mistake 51 Area / Pioneer Plus V2.0)
 TG_API_ID = int(os.getenv("TG_API_ID", "27943128"))
 TG_API_HASH = os.getenv("TG_API_HASH", "a4dcdb49ffb0a13a30e6060a73205").strip()
 TG_SESSION_STRING = os.getenv(
@@ -70,7 +70,26 @@ TG_SESSION_STRING = os.getenv(
     "1BVtsOHUBu14qUdrvm-ox9anHNYBzrgtitLj3mqvwhG-kOYN4leYMcZzX3u7ROBkqLK3vcXeQPrUdcWK6o5OFHaaOcEAW6faAPGzeQuBji6P0v5xsZ-7Q0vI4ABbyJPkVec9HHztlvdyi7jCOq5Lvw8RZF28QLyKXDtovaZvXQSejZTC8g8dcELp4cqLT9TyyN7APCHcQ-HMDRaLqzftOKP_oPzz7S93Lj0n-TpioKXXVWedgLKH_t1C-zg-AgjI9p0yHPT64d7RLSyLQyCPe4VA-lGOkRjRYL5Y33LVaoVmoslGffbDz5_rify73nLrEUzQfMJPrWxG1aJay4sMz2uvSQ67DBeg=",
 ).strip()
 TRX_SOURCE_CHANNEL_ID = int(os.getenv("TRX_SOURCE_CHANNEL_ID", "-1003275175053"))
-TRX_TARGET_TOPIC_ID = int(os.getenv("TRX_TARGET_TOPIC_ID", "886107"))  # Mistake 51 Area V2.0
+
+MISTAKE_TOPIC_ID = int(os.getenv("TRX_MISTAKE_TOPIC_ID", os.getenv("TRX_TARGET_TOPIC_ID", "886107")))
+PIONEER_TOPIC_ID = int(os.getenv("TRX_PIONEER_TOPIC_ID", "886109"))
+
+TRX_SIGNAL_SOURCES: Dict[str, Dict[str, Any]] = {
+    "mistake": {
+        "short": "MISTAKE",
+        "label": "Mistake 51 Area V2.0",
+        "topic_id": MISTAKE_TOPIC_ID,
+    },
+    "pioneer": {
+        "short": "PIONEER",
+        "label": "Pioneer Plus V2.0",
+        "topic_id": PIONEER_TOPIC_ID,
+    },
+}
+
+DEFAULT_TRX_SOURCE = (os.getenv("DEFAULT_TRX_SOURCE", "mistake") or "mistake").strip().lower()
+if DEFAULT_TRX_SOURCE not in TRX_SIGNAL_SOURCES:
+    DEFAULT_TRX_SOURCE = "mistake"
 
 TRX_SIGNAL_RE = re.compile(
     r"\btrx\b[^\d]*(\d+)\b.*?\b(big|small|b|s)\b",
@@ -192,6 +211,7 @@ class BotState:
         self.poll_lock = asyncio.Lock()
 
         self.active_game: str = DEFAULT_ACTIVE_GAME  # "WINGO" or "TRX"
+        self.trx_signal_source: str = DEFAULT_TRX_SOURCE  # "mistake" or "pioneer"
         self.signal_on: bool = True
         self.auto_bet_on: bool = AUTO_START_BET
         self.mode: str = DEFAULT_MODE
@@ -253,6 +273,12 @@ class BotState:
 
         self.rate_limit_until: float = 0.0
         self.last_poll_at: float = 0.0
+
+    def active_trx_source_info(self) -> Dict[str, Any]:
+        return TRX_SIGNAL_SOURCES.get(self.trx_signal_source, TRX_SIGNAL_SOURCES["mistake"])
+
+    def active_trx_topic_id(self) -> int:
+        return int(self.active_trx_source_info()["topic_id"])
 
     def reset_trx_cycle(self, require_initial_win: bool = True) -> None:
         self.current_level = 1
@@ -584,11 +610,12 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
 
     trx_btn = "TRX [Active]" if state.active_game == "TRX" else "TRX"
     wingo_btn = "WINGO [Active]" if state.active_game == "WINGO" else "WINGO"
+    src_btn = f"SigSrc: {state.active_trx_source_info()['short']}"
     dir_btn = f"Sig: {state.bet_direction}"
     tgt_btn = "Target: OFF" if state.target_pnl is None else f"Target: {state.target_pnl:+.0f}"
     return ReplyKeyboardMarkup(
         [
-            [trx_btn, wingo_btn, "Info"],
+            [trx_btn, wingo_btn, src_btn, "Info"],
             ["Start", "Stop", "Mode"],
             ["Range", dir_btn, tgt_btn],
             ["Login", "Balance", "Rebalance", "Reset"],
@@ -708,11 +735,12 @@ def _format_info_text() -> str:
     mode_str = f"{state.mode} ({'RUN' if state.auto_bet_on else 'STOP'})"
     sig_str = f"ON ({WINGO_POLL_INTERVAL:g}s)" if state.signal_on else "OFF"
     trx_listener_str = "Connected" if state.telethon_connected else "Offline"
+    src_info = state.active_trx_source_info()
     if state.active_game == "TRX":
         arm_str = "Armed" if state.trx_armed_by_win else "Wait-1st-WIN"
-        game_label = f"TRX Direct Bet (Mistake 51 #{TRX_TARGET_TOPIC_ID} | {trx_listener_str} | {arm_str})"
+        game_label = f"TRX Direct Bet ({src_info['short']} #{src_info['topic_id']} | {trx_listener_str} | {arm_str})"
     else:
-        game_label = "WINGO 30S"
+        game_label = f"WINGO 30S (TRX Src: {src_info['short']} #{src_info['topic_id']})"
     bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_pnl is None else f"{state.target_pnl:+.2f}"
     dir_label = "FOLLOW (အတည့်)" if state.bet_direction == "FOLLOW" else "REVERSE (ပြောင်းပြန်)"
@@ -1276,7 +1304,7 @@ async def _wingo_poll_loop(app: Application) -> None:
 
 
 async def _trx_signal_dispatcher_loop(app: Application) -> None:
-    print("[TRX] Direct bet dispatcher ready (WIN-first arming + Mistake 51 active-signal WIN/LOSS + 1,2,3... levels + 5-win block rules).", flush=True)
+    print("[TRX] Direct bet dispatcher ready (WIN-first arming + active-signal WIN/LOSS + 1,2,3... levels + 5-win block rules).", flush=True)
     while True:
         try:
             if state.active_game != "TRX":
@@ -1324,9 +1352,10 @@ async def _telethon_listener_loop() -> None:
                 return
 
             state.telethon_connected = True
+            src_info = state.active_trx_source_info()
             print(
-                f"[TELETHON] Listening live to Mistake 51 Area "
-                f"(chat_id={TRX_SOURCE_CHANNEL_ID}, topic_id={TRX_TARGET_TOPIC_ID})...",
+                f"[TELETHON] Listening live to {src_info['label']} "
+                f"(chat_id={TRX_SOURCE_CHANNEL_ID}, topic_id={src_info['topic_id']})...",
                 flush=True,
             )
 
@@ -1334,8 +1363,9 @@ async def _telethon_listener_loop() -> None:
             async def _on_trx_channel_msg(event: events.NewMessage.Event) -> None:
                 if event.chat_id != TRX_SOURCE_CHANNEL_ID:
                     return
+                target_topic_id = state.active_trx_topic_id()
                 topic_id = _extract_topic_id(event)
-                if topic_id != TRX_TARGET_TOPIC_ID:
+                if topic_id != target_topic_id:
                     return
 
                 txt = event.raw_text or ""
@@ -1347,7 +1377,7 @@ async def _telethon_listener_loop() -> None:
                         state.trx_armed_by_win = True
                         state.trx_has_active_signal = False
                         state.trx_win_queue.put_nowait(time.time())
-                        print(f"[TELETHON_WIN] topic={topic_id} WIN queued (armed & window closed).", flush=True)
+                        print(f"[TELETHON_WIN] src={state.trx_signal_source} topic={topic_id} WIN queued (armed & window closed).", flush=True)
                     return
 
                 parsed = _parse_trx_signal_text(txt)
@@ -1364,7 +1394,7 @@ async def _telethon_listener_loop() -> None:
                         "received_at": time.time(),
                     })
                     print(
-                        f"[TELETHON_RX] topic={topic_id} queued suffix={suffix} side={side} armed={state.trx_armed_by_win} active_game={state.active_game}",
+                        f"[TELETHON_RX] src={state.trx_signal_source} topic={topic_id} queued suffix={suffix} side={side} armed={state.trx_armed_by_win} active_game={state.active_game}",
                         flush=True,
                     )
                     return
@@ -1373,7 +1403,7 @@ async def _telethon_listener_loop() -> None:
                     if state.trx_has_active_signal:
                         state.trx_has_active_signal = False
                         state.trx_loss_queue.put_nowait(time.time())
-                        print(f"[TELETHON_WAIT] topic={topic_id} active signal closed as LOSS on Waiting message.", flush=True)
+                        print(f"[TELETHON_WAIT] src={state.trx_signal_source} topic={topic_id} active signal closed as LOSS on Waiting message.", flush=True)
                     return
 
             await tg_client.run_until_disconnected()
@@ -1393,6 +1423,38 @@ async def _telethon_listener_loop() -> None:
 
 
 # --- Telegram Handlers ---
+
+async def _set_trx_signal_source(update: Update, source_key: str) -> None:
+    if update.effective_chat:
+        state.chat_ids.add(update.effective_chat.id)
+    _close_submenus()
+
+    key = (source_key or "").strip().lower()
+    if key not in TRX_SIGNAL_SOURCES:
+        key = "mistake"
+
+    state.trx_signal_source = key
+    state.reset_trx_cycle(require_initial_win=True)
+    info = state.active_trx_source_info()
+    wait_note = " | Waiting for 1st WIN" if state.active_game == "TRX" else ""
+
+    if update.message:
+        await update.message.reply_text(
+            f"{E_SIGNAL} TRX Signal Source: {info['label']} (Topic #{info['topic_id']}){wait_note}",
+            reply_markup=_reply_keyboard(),
+        )
+
+
+async def cmd_trxsrc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    arg = (context.args[0] if context.args else "").strip().lower()
+    if arg in ("pioneer", "pioneer plus", "pioneer_plus", "886109"):
+        await _set_trx_signal_source(update, "pioneer")
+    elif arg in ("mistake", "mistake 51", "mistake_51", "886107"):
+        await _set_trx_signal_source(update, "mistake")
+    else:
+        next_key = "pioneer" if state.trx_signal_source == "mistake" else "mistake"
+        await _set_trx_signal_source(update, next_key)
+
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
@@ -1564,6 +1626,14 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"Select Range (Current: {state.range_label}):",
             reply_markup=_reply_keyboard(),
         )
+    elif low.startswith("sigsrc") or low in ("mistake", "pioneer", "pioneer plus"):
+        if "pioneer" in low:
+            await _set_trx_signal_source(update, "pioneer")
+        elif "mistake" in low:
+            await _set_trx_signal_source(update, "mistake")
+        else:
+            next_key = "pioneer" if state.trx_signal_source == "mistake" else "mistake"
+            await _set_trx_signal_source(update, next_key)
     elif low.startswith("sig:") or low in ("follow", "reverse", "အတည့်", "ပြောင်းပြန်"):
         if "reverse" in low or "ပြောင်းပြန်" in low or (low.startswith("sig:") and state.bet_direction == "FOLLOW"):
             await _set_bet_direction(update, "REVERSE")
@@ -1625,8 +1695,9 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif low.startswith("trx"):
         state.active_game = "TRX"
         conn_note = "Connected" if state.telethon_connected else "Connecting..."
+        src_info = state.active_trx_source_info()
         await update.message.reply_text(
-            f"Active game: TRX Direct Bet ({conn_note} | WINGO paused)",
+            f"Active game: TRX Direct Bet ({src_info['short']} #{src_info['topic_id']} | {conn_note} | WINGO paused)",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1666,6 +1737,15 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif data == "cmd_toggle_direction":
         state.bet_direction = "REVERSE" if state.bet_direction == "FOLLOW" else "FOLLOW"
         await query.message.reply_text(f"Signal Bet Mode: {state.bet_direction}", reply_markup=_reply_keyboard())
+    elif data == "cmd_toggle_trx_source":
+        next_key = "pioneer" if state.trx_signal_source == "mistake" else "mistake"
+        state.trx_signal_source = next_key
+        state.reset_trx_cycle(require_initial_win=True)
+        info = state.active_trx_source_info()
+        await query.message.reply_text(
+            f"TRX Signal Source: {info['label']} (Topic #{info['topic_id']})",
+            reply_markup=_reply_keyboard(),
+        )
     elif data == "cmd_toggle_autobet":
         state.auto_bet_on = not state.auto_bet_on
         if state.auto_bet_on:
@@ -1730,6 +1810,7 @@ async def _trx_signal_webhook(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "missing issue_suffix or side"}, status=400)
 
     if state.trx_has_active_signal:
+        state.trx_has_active_signal = False
         state.trx_loss_queue.put_nowait(time.time())
     if state.trx_armed_by_win:
         state.trx_has_active_signal = True
@@ -1754,6 +1835,7 @@ async def _run_all() -> None:
     app.add_handler(CommandHandler("virtual", cmd_virtual))
     app.add_handler(CommandHandler("follow", cmd_follow))
     app.add_handler(CommandHandler("reverse", cmd_reverse))
+    app.add_handler(CommandHandler("trxsrc", cmd_trxsrc))
     app.add_handler(CommandHandler("startbet", cmd_autobet_on))
     app.add_handler(CommandHandler("stopbet", cmd_autobet_off))
     app.add_handler(CallbackQueryHandler(on_callback))
@@ -1790,7 +1872,7 @@ async def _run_all() -> None:
         if state.active_game == "TRX":
             state.reset_trx_cycle(require_initial_win=True)
         print(f"[BOOT_AUTO_BET] Auto-Bet enabled on boot ({state.active_game} | {state.mode}).", flush=True)
-        extra = " | Waiting for 1st WIN" if state.active_game == "TRX" else ""
+        extra = f" | {state.active_trx_source_info()['short']} | Waiting for 1st WIN" if state.active_game == "TRX" else ""
         await _send_bet_log(
             app,
             f"{E_ROBOT} Bot Restarted & Auto-Bet STARTED ({state.active_game} | {state.mode} | {state.bet_direction} | Range {state.range_label} | B{state.block_index + 1}){extra}{login_note}",
