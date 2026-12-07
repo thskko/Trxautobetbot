@@ -1436,6 +1436,7 @@ async def _set_trx_signal_source(update: Update, source_key: str) -> None:
     state.trx_signal_source = key
     state.reset_trx_cycle(require_initial_win=True)
     info = state.active_trx_source_info()
+    print(f"[SIGSRC_SET] source={state.trx_signal_source} topic_id={info['topic_id']}", flush=True)
     wait_note = " | Waiting for 1st WIN" if state.active_game == "TRX" else ""
 
     if update.message:
@@ -1627,10 +1628,12 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=_reply_keyboard(),
         )
     elif low.startswith("sigsrc") or low in ("mistake", "pioneer", "pioneer plus"):
+        print(f"[SIGSRC_BTN] raw={raw!r} current={state.trx_signal_source}", flush=True)
         if "pioneer" in low:
             await _set_trx_signal_source(update, "pioneer")
         elif "mistake" in low:
-            await _set_trx_signal_source(update, "mistake")
+            next_key = "pioneer" if state.trx_signal_source == "mistake" else "mistake"
+            await _set_trx_signal_source(update, next_key)
         else:
             next_key = "pioneer" if state.trx_signal_source == "mistake" else "mistake"
             await _set_trx_signal_source(update, next_key)
@@ -1854,6 +1857,7 @@ async def _run_all() -> None:
 
     await app.initialize()
     await app.start()
+    await app.bot.delete_webhook(drop_pending_updates=True)
     if app.updater:
         await app.updater.start_polling(drop_pending_updates=True)
 
