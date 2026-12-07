@@ -1629,13 +1629,12 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif low.startswith("sigsrc") or low in ("mistake", "pioneer", "pioneer plus"):
         print(f"[SIGSRC_BTN] raw={raw!r} current={state.trx_signal_source}", flush=True)
-        if "pioneer" in low:
+        if low in ("pioneer", "pioneer plus"):
             await _set_trx_signal_source(update, "pioneer")
-        elif "mistake" in low:
-            next_key = "pioneer" if state.trx_signal_source == "mistake" else "mistake"
-            await _set_trx_signal_source(update, next_key)
+        elif low == "mistake":
+            await _set_trx_signal_source(update, "mistake")
         else:
-            next_key = "pioneer" if state.trx_signal_source == "mistake" else "mistake"
+            next_key = "mistake" if state.trx_signal_source == "pioneer" else "pioneer"
             await _set_trx_signal_source(update, next_key)
     elif low.startswith("sig:") or low in ("follow", "reverse", "အတည့်", "ပြောင်းပြန်"):
         if "reverse" in low or "ပြောင်းပြန်" in low or (low.startswith("sig:") and state.bet_direction == "FOLLOW"):
