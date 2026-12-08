@@ -97,11 +97,15 @@ TRX_SIGNAL_RE = re.compile(
 )
 TRX_WIN_RE = re.compile(r"\bwin\b", re.IGNORECASE)
 
+# 4 Blocks x 3 Steps (1 + 2 + 4 + 8 = 15 blocks divisor; 1 + 2 + 4 = 7 steps divisor => 15 * 7 = 105)
 DEFAULT_BLOCK_STEPS: List[List[int]] = [
     [100, 200, 400],
     [200, 400, 800],
     [400, 800, 1600],
+    [800, 1600, 3200],
 ]
+MAX_BLOCK_INDEX: int = len(DEFAULT_BLOCK_STEPS) - 1  # 3 -> B4
+
 RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
     "1-3": (1, 3),
     "2-4": (2, 4),
@@ -188,19 +192,23 @@ def _is_trx_waiting_message(text: str) -> bool:
 
 
 def _compute_block_steps_from_balance(balance: float) -> List[List[int]]:
-    if balance < 300:
+    """
+    Double Martingale across 4 blocks (weights 1, 2, 4, 8 -> sum 15)
+    and 3 steps per block (mults 1, 2, 4 -> sum 7).
+    Total divisor = 15 * 7 = 105. Base unit X = k * 100 where k = max(1, int(balance // 10500)).
+    """
+    if balance < 10500:
         return [row[:] for row in DEFAULT_BLOCK_STEPS]
 
-    total_units = int(balance // 100)
-    usable_units = max(7, total_units - (1 if total_units >= 10 else 0))
-    k = max(1, usable_units // 49)
-
-    block_weights = [1, 2, 4]
+    k = max(1, int(balance // 10500))
+    base_x = k * 100
+    block_weights = [1, 2, 4, 8]
     step_mults = [1, 2, 4]
+
     result: List[List[int]] = []
     for bw in block_weights:
-        base_unit = bw * k
-        row = [max(100, int(base_unit * m * 100)) for m in step_mults]
+        block_x = base_x * bw
+        row = [int(block_x * m) for m in step_mults]
         result.append(row)
     return result
 
@@ -684,12 +692,13 @@ async def _fetch_real_balance_cached(force: bool = False) -> Tuple[bool, float, 
 def _apply_rebalance_for_balance(bal: float) -> str:
     state.block_steps = _compute_block_steps_from_balance(bal)
     state.last_rebalance_balance = bal
-    b1, b2, b3 = state.block_steps
+    b1, b2, b3, b4 = state.block_steps
     return (
         f"Bal: {bal:,.2f} (10% Next: {bal * 1.10:,.2f})\n"
         f"B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}\n"
         f"B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}\n"
-        f"B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}"
+        f"B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}\n"
+        f"B4: {b4[0]:,} / {b4[1]:,} / {b4[2]:,}"
     )
 
 
@@ -746,10 +755,11 @@ def _format_info_text() -> str:
     dir_label = "FOLLOW (အတည့်)" if state.bet_direction == "FOLLOW" else "REVERSE (ပြောင်းပြန်)"
     active_lvl = state.active_bet_level()
 
-    b1, b2, b3 = state.block_steps
+    b1, b2, b3, b4 = state.block_steps
     b1_mark = f" {E_WIN} (Active)" if state.block_index == 0 else ""
     b2_mark = f" {E_WIN} (Active)" if state.block_index == 1 else ""
     b3_mark = f" {E_WIN} (Active)" if state.block_index == 2 else ""
+    b4_mark = f" {E_WIN} (Active)" if state.block_index == 3 else ""
 
     tot_games = state.wins + state.losses
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
@@ -762,7 +772,7 @@ def _format_info_text() -> str:
         status_line = ""
 
     return (
-        f"{E_INFO} INFO (CTW + 5D-ESN)\n"
+        f"{E_INFO} INFO (CTW + 5D-ESN | 4 Blocks x105)\n"
         f"{E_GAME} Game: {game_label} | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str}\n"
         f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | B{state.block_index + 1}\n"
         f"{E_TARGET} Bet Mode: {dir_label}\n"
@@ -770,7 +780,8 @@ def _format_info_text() -> str:
         f"{E_MONEY} Bal: {bal_val:,.2f} | {E_CASH} P/L: {state.net_pnl:+.2f} | {E_TARGET} Tgt: {tgt_str}\n\n"
         f"{E_BRICK} B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}{b1_mark}\n"
         f"{E_BRICK} B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}{b2_mark}\n"
-        f"{E_BRICK} B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}{b3_mark}"
+        f"{E_BRICK} B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}{b3_mark}\n"
+        f"{E_BRICK} B4: {b4[0]:,} / {b4[1]:,} / {b4[2]:,}{b4_mark}"
     )
 
 
@@ -794,7 +805,7 @@ async def _apply_win_progression(app: Application, game_tag: str) -> None:
     if state.waiting_for_5_wins:
         state.signal_win_streak += 1
         if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-            target_b = min(2, state.pending_block_target_after_5_wins)
+            target_b = min(MAX_BLOCK_INDEX, state.pending_block_target_after_5_wins)
             state.block_index = target_b
             state.waiting_for_5_wins = False
             state.signal_win_streak = 0
@@ -814,7 +825,7 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     if prev_lvl < state.level_max:
         return
 
-    if state.block_index >= 2:
+    if state.block_index >= MAX_BLOCK_INDEX:
         bal = state.active_balance()
         state.block_index = 0
         state.current_level = 1
@@ -825,14 +836,14 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         details = _apply_rebalance_for_balance(bal)
         await _send_bet_log(
             app,
-            f"{E_WARN} [{game_tag}] B3 max (L{state.level_max}) lost! Stopping B3 & splitting remaining balance into 3 new blocks from B1:\n{details}",
+            f"{E_WARN} [{game_tag}] B{MAX_BLOCK_INDEX + 1} max (L{state.level_max}) lost! Stopping B{MAX_BLOCK_INDEX + 1} & splitting remaining balance into 4 blocks from B1:\n{details}",
         )
         return
 
     if not state.waiting_for_5_wins:
         state.waiting_for_5_wins = True
         state.signal_win_streak = 0
-        state.pending_block_target_after_5_wins = min(2, state.block_index + 1)
+        state.pending_block_target_after_5_wins = min(MAX_BLOCK_INDEX, state.block_index + 1)
         await _send_bet_log(
             app,
             f"{E_WARN} [{game_tag}] Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1} ({state.bet_direction}). "
@@ -972,10 +983,16 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         await _send_bet_log(app, f"{E_TARGET} Target reached ({state.net_pnl:+.2f}). Auto-Bet stopped.")
         return
 
-    if not state.auto_bet_on or state.waiting_for_5_wins:
+    if not state.auto_bet_on:
+        print(f"[WINGO_SKIP_BET] next={short_next} auto_bet_on=False", flush=True)
+        return
+
+    if state.waiting_for_5_wins:
+        print(f"[WINGO_SKIP_BET] next={short_next} waiting_for_5_wins=True", flush=True)
         return
 
     if bet_lvl < state.level_min or bet_lvl > state.level_max:
+        print(f"[WINGO_SKIP_BET] next={short_next} bet_lvl=L{bet_lvl} range={state.range_label}", flush=True)
         await _send_bet_log(
             app,
             f"{E_WAIT} [WINGO 30S | {state.mode} | {state.bet_direction}] \u2022 {short_next} \u2014 L{bet_lvl} (Sig:{side}{sig_lvl} -> Bet:{bet_side}{bet_lvl}) | Outside Range {state.range_label}",
@@ -992,13 +1009,24 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         await asyncio.sleep(BET_DELAY_SEC)
 
     if state.mode == "REAL":
-        ok_bet, bet_msg = await state.client.place_bet(
-            type_id=WINGO_TYPE_ID,
-            issue_number=next_issue,
-            side=bet_side,
-            amount=amt,
-            mode="REAL",
-        )
+        print(f"[WINGO_TRY_BET] next={short_next} side={bet_side} lvl=L{bet_lvl} amt={amt}", flush=True)
+        try:
+            ok_bet, bet_msg = await asyncio.wait_for(
+                state.client.place_bet(
+                    type_id=WINGO_TYPE_ID,
+                    issue_number=next_issue,
+                    side=bet_side,
+                    amount=amt,
+                    mode="REAL",
+                ),
+                timeout=8.0,
+            )
+        except asyncio.TimeoutError:
+            ok_bet, bet_msg = False, "place_bet timeout (8s)"
+        except Exception as exc:
+            ok_bet, bet_msg = False, f"{type(exc).__name__}: {exc}"
+
+        print(f"[WINGO_BET_REAL] next={short_next} side={bet_side} amt={amt} ok={ok_bet} msg={bet_msg!r}", flush=True)
         if ok_bet:
             state.real_balance = round(max(0.0, state.real_balance - amt), 2)
             if state.cached_real_balance is not None:
@@ -1033,6 +1061,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             "mode": "VIRTUAL",
             "level": bet_lvl,
         }
+        print(f"[WINGO_BET_VIRT] next={short_next} side={bet_side} amt={amt}", flush=True)
         await _send_bet_log(
             app,
             f"{E_TARGET} BET [WINGO 30S | VIRTUAL | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (Sig:{side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
@@ -1361,6 +1390,8 @@ async def _telethon_listener_loop() -> None:
 
             @tg_client.on(events.NewMessage(chats=TRX_SOURCE_CHANNEL_ID))
             async def _on_trx_channel_msg(event: events.NewMessage.Event) -> None:
+                if state.active_game != "TRX":
+                    return
                 if event.chat_id != TRX_SOURCE_CHANNEL_ID:
                     return
                 target_topic_id = state.active_trx_topic_id()
