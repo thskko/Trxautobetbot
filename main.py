@@ -1668,7 +1668,10 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             next_key = "mistake" if state.trx_signal_source == "pioneer" else "pioneer"
             await _set_trx_signal_source(update, next_key)
     elif low.startswith("sig:") or low in ("follow", "reverse", "အတည့်", "ပြောင်းပြန်"):
-        if "reverse" in low or "ပြောင်းပြန်" in low or (low.startswith("sig:") and state.bet_direction == "FOLLOW"):
+        if low.startswith("sig:"):
+            next_dir = "FOLLOW" if state.bet_direction == "REVERSE" else "REVERSE"
+            await _set_bet_direction(update, next_dir)
+        elif "reverse" in low or "ပြောင်းပြန်" in low:
             await _set_bet_direction(update, "REVERSE")
         else:
             await _set_bet_direction(update, "FOLLOW")
