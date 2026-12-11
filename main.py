@@ -1998,19 +1998,9 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         else:
             await _set_bet_direction(update, "FOLLOW")
     elif low.startswith("flip2b") or low in ("flip on", "flip off", "autoflip"):
-        if low.endswith("on"):
-            await _toggle_auto_flip_2blocks(update, True)
-        elif low.endswith("off"):
-            await _toggle_auto_flip_2blocks(update, False)
-        else:
-            await _toggle_auto_flip_2blocks(update, None)
+        await _toggle_auto_flip_2blocks(update, None)
     elif low.startswith("b0") or low in ("block0", "block 0", "b0 on", "b0 off"):
-        if low.endswith("on"):
-            await _toggle_b0_gate(update, True)
-        elif low.endswith("off"):
-            await _toggle_b0_gate(update, False)
-        else:
-            await _toggle_b0_gate(update, None)
+        await _toggle_b0_gate(update, None)
     elif raw in RANGE_OPTIONS:
         l_min, l_max = RANGE_OPTIONS[raw]
         state.range_label = raw
