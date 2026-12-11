@@ -237,7 +237,7 @@ class BotState:
         self.reserved_balance: float = 0.0
         self.split_active: bool = False
 
-        # Block 0 gate for REAL mode: starts False (B0); becomes True after losing up to level_max
+        # Block 0 gate for REAL mode: starts False (B0); becomes True after 5 wins following loss up to level_max
         self.block_armed_by_loss: bool = False
 
         self.net_pnl: float = 0.0
@@ -744,6 +744,7 @@ def _apply_rebalance_for_balance(bal: float) -> str:
 
 
 async def _toggle_split_50_50(enable: Optional[bool] = None) -> Tuple[bool, str]:
+    # Always invert current split_active when enable is None
     target_on = (not state.split_active) if enable is None else bool(enable)
 
     if state.mode == "REAL":
@@ -862,7 +863,9 @@ def _format_info_text() -> str:
     if state.waiting_for_5_wins:
         status_line = f"{E_WAIT} Wait {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins: {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} -> Next B{state.pending_block_target_after_5_wins + 1}\n"
     elif state.mode == "REAL" and not state.block_armed_by_loss:
-        status_line = f"{E_WAIT} B0 (Wait Loss to L{state.level_max} before B1 bet)\n"
+        status_line = f"{E_WAIT} B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)\n"
+    elif state.block_index == 0 and state.mode == "REAL" and state.block_armed_by_loss:
+        status_line = f"{E_PIN} B1 Wins to B0: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
     elif state.block_index > 0:
         status_line = f"{E_PIN} B{state.block_index + 1} Wins to B1: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
     else:
@@ -932,18 +935,20 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     if prev_lvl < state.level_max:
         return
 
-    # In REAL mode, losing up to level_max arms B1 betting (exiting B0 wait-loss state)
+    # In REAL mode, losing up to level_max in B0 waits for 5 wins before arming B1 real bets
     if state.mode == "REAL" and not state.block_armed_by_loss:
-        state.block_armed_by_loss = True
         state.block_index = 0
         state.current_level = 1
         state.rev_level = 1
-        state.waiting_for_5_wins = False
+        state.waiting_for_5_wins = True
         state.signal_win_streak = 0
         state.block_wins_count = 0
+        state.pending_block_target_after_5_wins = 0
+        state.resume_b1_after_5_wins = True
         await _send_bet_log(
             app,
-            f"{E_TARGET} [{game_tag}] B0 loss up to L{state.level_max} completed! Armed & starting real bets from B1 (L1).",
+            f"{E_WAIT} [{game_tag}] B0 loss up to L{state.level_max} completed! "
+            f"Waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} wins before starting B1 (L1).",
         )
         return
 
@@ -984,6 +989,43 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
             f"{E_WARN} [{game_tag}] Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1} ({state.bet_direction}). "
             f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} wins -> B{state.pending_block_target_after_5_wins + 1}.",
         )
+
+
+def _record_block_win_and_check_b0(mode: str) -> str:
+    """
+    Tracks wins inside active block:
+    - On B1 (block_index == 0) in REAL mode (when armed): 5 wins returns to B0 (unarmed).
+    - On B2..B4 (block_index > 0): 5 wins returns to B1 (and B0 in REAL mode).
+    """
+    if state.block_index == 0 and mode == "REAL" and state.block_armed_by_loss:
+        state.block_wins_count += 1
+        if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+            state.block_wins_count = 0
+            state.block_armed_by_loss = False
+            state.current_level = 1
+            state.rev_level = 1
+            return (
+                f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B1 completed -> "
+                f"Returned to B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)!"
+            )
+        return f"\n{E_PIN} B1 Win progress to B0: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}"
+
+    if state.block_index > 0:
+        state.block_wins_count += 1
+        if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+            prev_b = state.block_index + 1
+            state.block_index = 0
+            state.block_wins_count = 0
+            if mode == "REAL":
+                state.block_armed_by_loss = False
+                return (
+                    f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{prev_b} completed -> "
+                    f"Returned to B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)!"
+                )
+            return f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{prev_b} completed -> Returned to B1!"
+        return f"\n{E_PIN} B{state.block_index + 1} Win progress: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}"
+
+    return ""
 
 
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
@@ -1044,20 +1086,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                     if state.cached_real_balance is not None:
                         state.cached_real_balance = state.real_balance
 
-                extra_note = ""
-                if state.block_index > 0:
-                    state.block_wins_count += 1
-                    if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-                        prev_b = state.block_index + 1
-                        state.block_index = 0
-                        state.block_wins_count = 0
-                        if mode == "REAL":
-                            state.block_armed_by_loss = False
-                            extra_note = f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{prev_b} completed -> B0 (Wait loss to L{state.level_max} before B1 bet)!"
-                        else:
-                            extra_note = f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{prev_b} completed -> Returned to B1!"
-                    else:
-                        extra_note = f"\n{E_PIN} B{state.block_index + 1} Win progress: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}"
+                extra_note = _record_block_win_and_check_b0(mode)
 
                 await _send_bet_log(
                     app,
@@ -1067,6 +1096,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             else:
                 state.net_pnl = round(state.net_pnl - amt, 2)
                 state.losses += 1
+                state.block_wins_count = 0
                 await _send_bet_log(
                     app,
                     f"{E_LOSS} LOSS [WINGO 30S | {mode} | {bet_dir}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
@@ -1121,7 +1151,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         return
 
     if not state.can_place_block_bet():
-        print(f"[WINGO_SKIP_B0] next={short_next} waiting loss up to L{state.level_max}", flush=True)
+        print(f"[WINGO_SKIP_B0] next={short_next} waiting loss/5-wins to B1", flush=True)
         return
 
     if state.waiting_for_5_wins:
@@ -1234,20 +1264,7 @@ async def _handle_trx_channel_win(app: Application) -> None:
             if state.cached_real_balance is not None:
                 state.cached_real_balance = state.real_balance
 
-        extra_note = ""
-        if state.block_index > 0:
-            state.block_wins_count += 1
-            if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-                prev_b = state.block_index + 1
-                state.block_index = 0
-                state.block_wins_count = 0
-                if mode == "REAL":
-                    state.block_armed_by_loss = False
-                    extra_note = f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{prev_b} completed -> B0 (Wait loss to L{state.level_max} before B1 bet)!"
-                else:
-                    extra_note = f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{prev_b} completed -> Returned to B1!"
-            else:
-                extra_note = f"\n{E_PIN} B{state.block_index + 1} Win progress: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}"
+        extra_note = _record_block_win_and_check_b0(mode)
 
         await _send_bet_log(
             app,
@@ -1294,6 +1311,7 @@ async def _settle_previous_trx_step_as_loss_if_any(app: Application) -> None:
 
         state.net_pnl = round(state.net_pnl - amt, 2)
         state.losses += 1
+        state.block_wins_count = 0
         next_lvl = max(1, prev_lvl + 1)
         state.current_level = next_lvl
         state.rev_level = next_lvl
@@ -1307,6 +1325,7 @@ async def _settle_previous_trx_step_as_loss_if_any(app: Application) -> None:
     elif open_step:
         prev_lvl = int(open_step.get("level", state.active_bet_level()))
         suffix = str(open_step.get("suffix", "-"))
+        state.block_wins_count = 0
         next_lvl = max(1, prev_lvl + 1)
         state.current_level = next_lvl
         state.rev_level = next_lvl
@@ -1364,7 +1383,7 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
     }
 
     if not state.can_place_block_bet():
-        print(f"[TRX_SKIP_B0] suffix={suffix} waiting loss up to L{state.level_max}", flush=True)
+        print(f"[TRX_SKIP_B0] suffix={suffix} waiting loss/5-wins to B1", flush=True)
         return
 
     if state.waiting_for_5_wins:
@@ -1697,7 +1716,7 @@ async def cmd_real(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _close_submenus()
     if update.message:
         await update.message.reply_text(
-            f"Switched to REAL mode (B0: Wait loss up to L{state.level_max} before B1 bet).",
+            f"Switched to REAL mode (B0: Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1753,6 +1772,9 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if state.mode == "REAL":
         state.block_armed_by_loss = False
     state.resume_b1_after_5_wins = False
+    state.waiting_for_5_wins = False
+    state.signal_win_streak = 0
+    state.block_wins_count = 0
     if state.active_game == "TRX":
         state.reset_trx_cycle(require_initial_win=True)
     else:
@@ -1761,7 +1783,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if update.message:
         extra = ""
         if state.mode == "REAL":
-            extra += f" | B0: Wait loss to L{state.level_max}"
+            extra += f" | B0: Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1"
         if state.active_game == "TRX":
             extra += " | Waiting for 1st WIN"
         await update.message.reply_text(
