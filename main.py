@@ -943,6 +943,8 @@ def _maybe_flip_direction_on_next_block() -> str:
     state.bet_direction = new_dir
     state.flip_direction_on_next_block = False
     state.consecutive_lost_blocks = 0
+    state.current_level = 1
+    state.rev_level = 1
     return f" | Direction flipped: {old_dir} -> {new_dir}"
 
 
@@ -950,9 +952,10 @@ async def _apply_win_progression(app: Application, game_tag: str) -> None:
     if state.waiting_for_5_wins:
         state.signal_win_streak += 1
         if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-            won_dir = state.bet_direction
             target_b = min(MAX_BLOCK_INDEX, state.pending_block_target_after_5_wins)
             state.block_index = target_b
+            state.current_level = 1
+            state.rev_level = 1
             state.waiting_for_5_wins = False
             state.signal_win_streak = 0
             state.block_wins_count = 0
@@ -960,9 +963,11 @@ async def _apply_win_progression(app: Application, game_tag: str) -> None:
                 state.block_armed_by_loss = True
                 state.resume_b1_after_5_wins = False
             flip_msg = _maybe_flip_direction_on_next_block()
+            state.current_level = 1
+            state.rev_level = 1
             await _send_bet_log(
                 app,
-                f"{E_WIN} [{game_tag}] {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {won_dir} Wins reached! Advancing to B{state.block_index + 1} (Range {state.range_label}){flip_msg}.",
+                f"{E_WIN} [{game_tag}] {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} Wins reached! Advancing to B{state.block_index + 1} (Range {state.range_label}){flip_msg}.",
             )
         else:
             await _send_bet_log(
@@ -972,9 +977,7 @@ async def _apply_win_progression(app: Application, game_tag: str) -> None:
 
 
 async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int) -> None:
-    # Only trigger Range max loss when losing at exact level_max (e.g., L4 in Range 2-4);
-    # ignore levels outside the active range (e.g., L5) so stale/out-of-range losses never cause false block losses or flips.
-    if prev_lvl != state.level_max:
+    if prev_lvl < state.level_max:
         return
 
     # In REAL mode with B0 gate ON, losing up to level_max in B0 waits for 5 wins before arming B1 real bets
