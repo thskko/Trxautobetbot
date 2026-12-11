@@ -1895,12 +1895,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif low in ("stop", "autobet off"):
         await cmd_autobet_off(update, context)
     elif low.startswith("split"):
-        if "on" in low and not low.endswith("off"):
-            _, msg = await _toggle_split_50_50(True)
-        elif "off" in low:
-            _, msg = await _toggle_split_50_50(False)
-        else:
-            _, msg = await _toggle_split_50_50(None)
+        _, msg = await _toggle_split_50_50(None)
         await update.message.reply_text(msg, reply_markup=_reply_keyboard())
     elif low == "rebalance":
         _, msg = await _perform_rebalance(reset_block=True)
