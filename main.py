@@ -744,7 +744,6 @@ def _apply_rebalance_for_balance(bal: float) -> str:
 
 
 async def _toggle_split_50_50(enable: Optional[bool] = None) -> Tuple[bool, str]:
-    # Always invert current split_active when enable is None
     target_on = (not state.split_active) if enable is None else bool(enable)
 
     if state.mode == "REAL":
@@ -993,7 +992,7 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
 
 def _record_block_win_and_check_b0(mode: str) -> str:
     """
-    Tracks wins inside active block:
+    Counts wins within the active block/range:
     - On B1 (block_index == 0) in REAL mode (when armed): 5 wins returns to B0 (unarmed).
     - On B2..B4 (block_index > 0): 5 wins returns to B1 (and B0 in REAL mode).
     """
@@ -1096,7 +1095,6 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             else:
                 state.net_pnl = round(state.net_pnl - amt, 2)
                 state.losses += 1
-                state.block_wins_count = 0
                 await _send_bet_log(
                     app,
                     f"{E_LOSS} LOSS [WINGO 30S | {mode} | {bet_dir}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
@@ -1311,7 +1309,6 @@ async def _settle_previous_trx_step_as_loss_if_any(app: Application) -> None:
 
         state.net_pnl = round(state.net_pnl - amt, 2)
         state.losses += 1
-        state.block_wins_count = 0
         next_lvl = max(1, prev_lvl + 1)
         state.current_level = next_lvl
         state.rev_level = next_lvl
@@ -1325,7 +1322,6 @@ async def _settle_previous_trx_step_as_loss_if_any(app: Application) -> None:
     elif open_step:
         prev_lvl = int(open_step.get("level", state.active_bet_level()))
         suffix = str(open_step.get("suffix", "-"))
-        state.block_wins_count = 0
         next_lvl = max(1, prev_lvl + 1)
         state.current_level = next_lvl
         state.rev_level = next_lvl
