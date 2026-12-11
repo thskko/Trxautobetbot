@@ -226,6 +226,7 @@ class BotState:
         self.mode: str = DEFAULT_MODE
         self.bet_direction: str = "FOLLOW"
         self.auto_flip_2blocks: bool = True  # Toggle: auto-flip direction after 2 lost blocks + 5 wins
+        self.b0_gate_on: bool = True  # Toggle: enforce B0 wait-for-5-wins gate in REAL mode
         self.mode_menu_open: bool = False
         self.range_menu_open: bool = False
 
@@ -324,6 +325,8 @@ class BotState:
         return self.active_balance() >= self.target_balance
 
     def can_place_block_bet(self) -> bool:
+        if not self.b0_gate_on:
+            return True
         if self.mode != "REAL":
             return True
         return self.block_armed_by_loss
@@ -648,13 +651,14 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
     src_btn = f"SigSrc: {state.active_trx_source_info()['short']}"
     dir_btn = f"Sig: {state.bet_direction}"
     flip_btn = "Flip2B: ON" if state.auto_flip_2blocks else "Flip2B: OFF"
+    b0_btn = "B0: ON" if state.b0_gate_on else "B0: OFF"
     tgt_btn = "Target: OFF" if state.target_balance is None else f"Target: {state.target_balance:,.0f}"
     split_btn = "Split: ON" if state.split_active else "Split: OFF"
     return ReplyKeyboardMarkup(
         [
             [trx_btn, wingo_btn, src_btn, "Info"],
             ["Start", "Stop", "Mode"],
-            ["Range", dir_btn, flip_btn, tgt_btn],
+            ["Range", dir_btn, flip_btn, b0_btn, tgt_btn],
             ["Login", "Balance", "Rebalance", split_btn, "Reset"],
         ],
         resize_keyboard=True,
@@ -820,7 +824,7 @@ async def _perform_rebalance(reset_block: bool = True) -> Tuple[bool, str]:
         state.consecutive_lost_blocks = 0
         state.flip_direction_on_next_block = False
         if state.mode == "REAL":
-            state.block_armed_by_loss = False
+            state.block_armed_by_loss = not state.b0_gate_on
 
     details = _apply_rebalance_for_balance(bal)
     return True, f"Rebalanced ({state.mode}) -> B{state.block_index + 1} / L{state.active_bet_level()}\n{details}"
@@ -858,6 +862,7 @@ def _format_info_text() -> str:
     tgt_str = "OFF" if state.target_balance is None else f"{state.target_balance:,.2f}"
     dir_label = "FOLLOW (အတည့်)" if state.bet_direction == "FOLLOW" else "REVERSE (ပြောင်းပြန်)"
     flip_cfg = "ON" if state.auto_flip_2blocks else "OFF"
+    b0_cfg = "ON" if state.b0_gate_on else "OFF"
     active_lvl = state.active_bet_level()
 
     b1, b2, b3, b4 = state.block_steps
@@ -871,9 +876,9 @@ def _format_info_text() -> str:
 
     if state.waiting_for_5_wins:
         status_line = f"{E_WAIT} Wait {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins: {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} -> Next B{state.pending_block_target_after_5_wins + 1}\n"
-    elif state.mode == "REAL" and not state.block_armed_by_loss:
+    elif state.mode == "REAL" and state.b0_gate_on and not state.block_armed_by_loss:
         status_line = f"{E_WAIT} B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)\n"
-    elif state.block_index == 0 and state.mode == "REAL" and state.block_armed_by_loss:
+    elif state.block_index == 0 and state.mode == "REAL" and state.b0_gate_on and state.block_armed_by_loss:
         status_line = f"{E_PIN} B1 Wins to B0: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
     elif state.block_index > 0:
         status_line = f"{E_PIN} B{state.block_index + 1} Wins to B1: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
@@ -883,11 +888,11 @@ def _format_info_text() -> str:
     if state.auto_flip_2blocks:
         flip_note = " (Flip after 5 wins)" if state.flip_direction_on_next_block else ""
         lost_blk_line = (
-            f"{E_WARN} Auto-Flip (2B): {flip_cfg} | "
+            f"{E_WARN} Auto-Flip (2B): {flip_cfg} | B0 Gate: {b0_cfg} | "
             f"Lost Blocks: {state.consecutive_lost_blocks}/{BLOCKS_TO_FLIP_DIRECTION}{flip_note}\n"
         )
     else:
-        lost_blk_line = f"{E_WARN} Auto-Flip (2B): {flip_cfg}\n"
+        lost_blk_line = f"{E_WARN} Auto-Flip (2B): {flip_cfg} | B0 Gate: {b0_cfg}\n"
 
     split_line = (
         f"{E_CASH} Split 50/50: {'ON' if state.split_active else 'OFF'} | Reserve: {state.reserved_balance:,.2f}\n"
@@ -969,8 +974,8 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     if prev_lvl < state.level_max:
         return
 
-    # In REAL mode, losing up to level_max in B0 waits for 5 wins before arming B1 real bets
-    if state.mode == "REAL" and not state.block_armed_by_loss:
+    # In REAL mode with B0 gate ON, losing up to level_max in B0 waits for 5 wins before arming B1 real bets
+    if state.mode == "REAL" and state.b0_gate_on and not state.block_armed_by_loss:
         state.block_index = 0
         state.current_level = 1
         state.rev_level = 1
@@ -1010,15 +1015,21 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         state.block_index = 0
         state.current_level = 1
         state.rev_level = 1
-        state.waiting_for_5_wins = True
+        state.waiting_for_5_wins = state.b0_gate_on
         state.signal_win_streak = 0
         state.block_wins_count = 0
         state.pending_block_target_after_5_wins = 0
-        state.resume_b1_after_5_wins = True
+        state.resume_b1_after_5_wins = state.b0_gate_on
+        state.block_armed_by_loss = not state.b0_gate_on
         details = _apply_rebalance_for_balance(bal)
+        wait_txt = (
+            f"waiting {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to resume B1"
+            if state.b0_gate_on
+            else "B0 gate OFF -> ready on B1"
+        )
         await _send_bet_log(
             app,
-            f"{E_WARN} [{game_tag}] B{MAX_BLOCK_INDEX + 1} max (L{state.level_max}) lost!{flip_note} Rebalanced with full available pool & waiting {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to resume B1:\n{details}",
+            f"{E_WARN} [{game_tag}] B{MAX_BLOCK_INDEX + 1} max (L{state.level_max}) lost!{flip_note} Rebalanced with full available pool & {wait_txt}:\n{details}",
         )
         return
 
@@ -1036,10 +1047,10 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
 def _record_block_win_and_check_b0(mode: str) -> str:
     """
     Counts wins within the active block/range:
-    - On B1 (block_index == 0) in REAL mode (when armed): 5 wins returns to B0 (unarmed).
-    - On B2..B4 (block_index > 0): 5 wins returns to B1 (and B0 in REAL mode).
+    - On B1 (block_index == 0) in REAL mode (when armed and B0 gate is ON): 5 wins returns to B0 (unarmed).
+    - On B2..B4 (block_index > 0): 5 wins returns to B1 (and B0 in REAL mode if B0 gate is ON).
     """
-    if state.block_index == 0 and mode == "REAL" and state.block_armed_by_loss:
+    if state.block_index == 0 and mode == "REAL" and state.b0_gate_on and state.block_armed_by_loss:
         state.block_wins_count += 1
         if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
             state.block_wins_count = 0
@@ -1062,7 +1073,7 @@ def _record_block_win_and_check_b0(mode: str) -> str:
             state.block_wins_count = 0
             state.consecutive_lost_blocks = 0
             state.flip_direction_on_next_block = False
-            if mode == "REAL":
+            if mode == "REAL" and state.b0_gate_on:
                 state.block_armed_by_loss = False
                 return (
                     f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{prev_b} completed -> "
@@ -1755,11 +1766,16 @@ async def cmd_real(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.mode = "REAL"
-    state.block_armed_by_loss = False
+    state.block_armed_by_loss = not state.b0_gate_on
     _close_submenus()
     if update.message:
+        b0_desc = (
+            f"B0: Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1"
+            if state.b0_gate_on
+            else "B0 Gate OFF: Direct B1 (L1) enabled"
+        )
         await update.message.reply_text(
-            f"Switched to REAL mode (B0: Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1).",
+            f"Switched to REAL mode ({b0_desc}).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1810,6 +1826,30 @@ async def _toggle_auto_flip_2blocks(update: Update, enable: Optional[bool] = Non
         )
 
 
+async def _toggle_b0_gate(update: Update, enable: Optional[bool] = None) -> None:
+    if update.effective_chat:
+        state.chat_ids.add(update.effective_chat.id)
+    _close_submenus()
+    state.b0_gate_on = (not state.b0_gate_on) if enable is None else bool(enable)
+    if state.b0_gate_on:
+        state.block_armed_by_loss = False
+        status_txt = (
+            f"ON (REAL mode မှာ B0 gate ဖွင့်ထားသည် — L{state.level_max} ရှုံးပြီး "
+            f"{REQUIRED_WINS_TO_ADVANCE_OR_RESET} win စောင့်မှ B1 စမည်)"
+        )
+    else:
+        state.block_armed_by_loss = True
+        state.waiting_for_5_wins = False
+        state.signal_win_streak = 0
+        state.resume_b1_after_5_wins = False
+        status_txt = "OFF (B0 gate ပိတ်ထားသည် — 5 win မစောင့်ဘဲ B1/L1 ကနေ တိုက်ရိုက် bet ခွင့်ပြုမည်)"
+    if update.message:
+        await update.message.reply_text(
+            f"{E_TARGET} Block 0 Gate: {status_txt}",
+            reply_markup=_reply_keyboard(),
+        )
+
+
 async def cmd_follow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _set_bet_direction(update, "FOLLOW")
 
@@ -1834,7 +1874,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     state.auto_bet_on = True
     if state.mode == "REAL":
-        state.block_armed_by_loss = False
+        state.block_armed_by_loss = not state.b0_gate_on
     state.resume_b1_after_5_wins = False
     state.waiting_for_5_wins = False
     state.signal_win_streak = 0
@@ -1849,11 +1889,15 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if update.message:
         extra = ""
         if state.mode == "REAL":
-            extra += f" | B0: Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1"
+            extra += (
+                f" | B0: Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1"
+                if state.b0_gate_on
+                else " | B0 Gate: OFF"
+            )
         if state.active_game == "TRX":
             extra += " | Waiting for 1st WIN"
         await update.message.reply_text(
-            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | {state.bet_direction} | Flip2B: {'ON' if state.auto_flip_2blocks else 'OFF'} | Range {state.range_label} | B{state.block_index + 1} | L{state.active_bet_level()}){extra}.",
+            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | {state.bet_direction} | Flip2B: {'ON' if state.auto_flip_2blocks else 'OFF'} | B0: {'ON' if state.b0_gate_on else 'OFF'} | Range {state.range_label} | B{state.block_index + 1} | L{state.active_bet_level()}){extra}.",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1960,6 +2004,13 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await _toggle_auto_flip_2blocks(update, False)
         else:
             await _toggle_auto_flip_2blocks(update, None)
+    elif low.startswith("b0") or low in ("block0", "block 0", "b0 on", "b0 off"):
+        if low.endswith("on"):
+            await _toggle_b0_gate(update, True)
+        elif low.endswith("off"):
+            await _toggle_b0_gate(update, False)
+        else:
+            await _toggle_b0_gate(update, None)
     elif raw in RANGE_OPTIONS:
         l_min, l_max = RANGE_OPTIONS[raw]
         state.range_label = raw
@@ -2006,7 +2057,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.resume_b1_after_5_wins = False
         state.consecutive_lost_blocks = 0
         state.flip_direction_on_next_block = False
-        state.block_armed_by_loss = False
+        state.block_armed_by_loss = not state.b0_gate_on
         state.reserved_balance = 0.0
         state.split_active = False
         state.net_pnl = 0.0
@@ -2067,7 +2118,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif data == "cmd_toggle_mode":
         state.mode = "REAL" if state.mode == "VIRTUAL" else "VIRTUAL"
         if state.mode == "REAL":
-            state.block_armed_by_loss = False
+            state.block_armed_by_loss = not state.b0_gate_on
         await query.message.reply_text(f"Switched to {state.mode} mode.", reply_markup=_reply_keyboard())
     elif data == "cmd_toggle_direction":
         state.bet_direction = "REVERSE" if state.bet_direction == "FOLLOW" else "FOLLOW"
@@ -2078,6 +2129,19 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         state.flip_direction_on_next_block = False
         await query.message.reply_text(
             f"Auto-Flip (2B): {'ON' if state.auto_flip_2blocks else 'OFF'}",
+            reply_markup=_reply_keyboard(),
+        )
+    elif data == "cmd_toggle_b0":
+        state.b0_gate_on = not state.b0_gate_on
+        if state.b0_gate_on:
+            state.block_armed_by_loss = False
+        else:
+            state.block_armed_by_loss = True
+            state.waiting_for_5_wins = False
+            state.signal_win_streak = 0
+            state.resume_b1_after_5_wins = False
+        await query.message.reply_text(
+            f"B0 Gate: {'ON' if state.b0_gate_on else 'OFF'}",
             reply_markup=_reply_keyboard(),
         )
     elif data == "cmd_toggle_trx_source":
@@ -2093,7 +2157,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         state.auto_bet_on = not state.auto_bet_on
         if state.auto_bet_on:
             if state.mode == "REAL":
-                state.block_armed_by_loss = False
+                state.block_armed_by_loss = not state.b0_gate_on
             if state.active_game == "TRX":
                 state.reset_trx_cycle(require_initial_win=True)
             else:
@@ -2216,14 +2280,14 @@ async def _run_all() -> None:
 
     if state.auto_bet_on:
         if state.mode == "REAL":
-            state.block_armed_by_loss = False
+            state.block_armed_by_loss = not state.b0_gate_on
         if state.active_game == "TRX":
             state.reset_trx_cycle(require_initial_win=True)
         print(f"[BOOT_AUTO_BET] Auto-Bet enabled on boot ({state.active_game} | {state.mode}).", flush=True)
         extra = f" | {state.active_trx_source_info()['short']} | Waiting for 1st WIN" if state.active_game == "TRX" else ""
         await _send_bet_log(
             app,
-            f"{E_ROBOT} Bot Restarted & Auto-Bet STARTED ({state.active_game} | {state.mode} | {state.bet_direction} | Flip2B: {'ON' if state.auto_flip_2blocks else 'OFF'} | Range {state.range_label} | B{state.block_index + 1}){extra}{login_note}",
+            f"{E_ROBOT} Bot Restarted & Auto-Bet STARTED ({state.active_game} | {state.mode} | {state.bet_direction} | Flip2B: {'ON' if state.auto_flip_2blocks else 'OFF'} | B0: {'ON' if state.b0_gate_on else 'OFF'} | Range {state.range_label} | B{state.block_index + 1}){extra}{login_note}",
         )
 
     wingo_task = asyncio.create_task(_wingo_poll_loop(app))
