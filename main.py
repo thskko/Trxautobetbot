@@ -1001,7 +1001,7 @@ def _format_agents_summary() -> str:
         f"{E_ROBOT} 30 Strategy Agents (Virtual vB1..vB7 | REAL Blocks: {state.real_block_count})\n"
         f"{sniper_txt}\n"
         f"{E_PIN} vB4+ Agents: {vb4_line}\n\n"
-        f"{E_INFO} Top 8 by Virtual Block/Level:\n" + "\n".join(f" {r}" for r in rows)
+        f"{E_INFO} Top 8 by Virtual Block/Level:\n" + "\n".join(f"• {r}" for r in rows)
     )
 
 
@@ -1293,15 +1293,15 @@ async def _sync_sniper_with_virtual_agents(
             state.flip_direction_on_next_block = False
             await _send_bet_log(
                 app,
-                f"{E_ALERT} SNIPER TRIGGERED [{chosen.code}  {chosen.name}] at {short_issue}!\n"
-                f" Virtual: vB{chosen.block_index + 1} (L{chosen.level}) | WR: {chosen.win_rate_pct()}%\n"
-                f" REAL Action: Start R:B1 (L1) | 5W target: 0/5",
+                f"{E_ALERT} SNIPER TRIGGERED [{chosen.code} — {chosen.name}] at {short_issue}!\n"
+                f"• Virtual: vB{chosen.block_index + 1} (L{chosen.level}) | WR: {chosen.win_rate_pct()}%\n"
+                f"• REAL Action: Start R:B1 (L1) | 5W target: 0/5",
             )
             await _send_signal_channel(
                 app,
-                f"{E_ALERT} SNIPER READY [{chosen.code}  {chosen.name}]\n"
-                f" Virtual: vB{chosen.block_index + 1} (L{chosen.level}) | WR: {chosen.win_rate_pct()}%\n"
-                f" REAL Action: Start R:B1 (L1)",
+                f"{E_ALERT} SNIPER READY [{chosen.code} — {chosen.name}]\n"
+                f"• Virtual: vB{chosen.block_index + 1} (L{chosen.level}) | WR: {chosen.win_rate_pct()}%\n"
+                f"• REAL Action: Start R:B1 (L1)",
             )
         return
 
@@ -1996,7 +1996,7 @@ async def _toggle_real_block_count(update: Update, target_blocks: Optional[int] 
     if state.block_index > state.max_real_block_index():
         state.block_index = state.max_real_block_index()
 
-    div_note = "49 (1+2+4 blocks)" if state.real_block_count == 3 else "105 (1+2+4+8 blocks)"
+    div_note = "÷49 (1+2+4 blocks)" if state.real_block_count == 3 else "÷105 (1+2+4+8 blocks)"
     if update.message:
         await update.message.reply_text(
             f"{E_BRICK} REAL Block Split set to {state.real_block_count} Blocks ({div_note}).\n"
@@ -2274,12 +2274,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=_reply_keyboard(),
         )
     elif low.startswith("blocks"):
-        if "3" in low:
-            await _toggle_real_block_count(update, 3)
-        elif "4" in low:
-            await _toggle_real_block_count(update, 4)
-        else:
-            await _toggle_real_block_count(update, None)
+        await _toggle_real_block_count(update, None)
     elif low == "agents":
         await cmd_agents(update, context)
     elif low.startswith("sigsrc") or low in ("mistake", "pioneer", "pioneer plus"):
