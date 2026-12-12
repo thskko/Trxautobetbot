@@ -115,7 +115,7 @@ DEFAULT_BLOCK_STEPS_3: List[List[int]] = [
 ]
 
 TOTAL_AGENTS_COUNT = 1000
-META_AGENT_ID = TOTAL_AGENTS_COUNT
+META_AGENT_ID = TOTAL_AGENTS_COUNT + 1  # reserved display/fallback ID; not an Agent
 DEFAULT_ENTRY_BLOCK = max(1, int(os.getenv("DEFAULT_ENTRY_BLOCK", "6")))
 
 RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
@@ -191,7 +191,7 @@ def _build_unique_1000_strategies() -> List[Tuple[str, Dict[str, Any]]]:
     ]
 
     agent_num = 30
-    while len(strategies) < (TOTAL_AGENTS_COUNT - 1):
+    while len(strategies) < TOTAL_AGENTS_COUNT:
         created = False
         for salt in range(0, 5000):
             fam = families[(agent_num * 7 + salt * 13) % len(families)]
@@ -248,8 +248,6 @@ def _build_unique_1000_strategies() -> List[Tuple[str, Dict[str, Any]]]:
         if not created:
             raise RuntimeError("Unable to generate 1000 unique strategy signatures.")
 
-    meta_label = f"A{META_AGENT_ID:04d} Top5 Meta-Vote"
-    strategies.append((meta_label, {"kind": "meta", "sig": ("meta", META_AGENT_ID)}))
     return strategies
 
 
@@ -454,7 +452,7 @@ class BotState:
         self.agents: List[VirtualAgentState] = [
             VirtualAgentState(i + 1, STRATEGY_DEFS[i][0]) for i in range(TOTAL_AGENTS_COUNT)
         ]
-        self.lead_agent_id: int = META_AGENT_ID
+        self.lead_agent_id: int = 1
         self.locked_agent_id: Optional[int] = None
 
         self.last_seen_issue: str = ""
@@ -590,7 +588,7 @@ class BotState:
             return "S" if s == "B" else "B"
         return s
 
-    def step_amount_for_level(self, lvl: int) -> float:
+    def step_amount_for_level(self, lvl: int, block_index: Optional[int] = None) -> float:
         """
         Range (ဥပမာ 2-4) အတွင်း စထိုးသည့် lvl == level_min (ဥပမာ L2) တွင်
         လက်ရှိ Block ၏ L1 (row[0]) ပမာဏမှ စတင်ပြီး range ထဲ ဆက်တက်ပါက row[1], row[2] သုံးသည်။
@@ -599,7 +597,8 @@ class BotState:
             self.block_steps = _compute_block_steps_from_balance(
                 self.split_working_balance(), self.real_block_count
             )
-        b_idx = max(0, min(len(self.block_steps) - 1, self.block_index))
+        selected_block = self.block_index if block_index is None else int(block_index)
+        b_idx = max(0, min(len(self.block_steps) - 1, selected_block))
         row = self.block_steps[b_idx]
         rel_step = max(0, int(lvl) - int(self.level_min))
         if rel_step < len(row):
@@ -977,18 +976,8 @@ class BotState:
     def compute_all_agent_predictions(self, items: List[Dict[str, Any]]) -> Dict[int, str]:
         seq, bs_seq = self._extract_ordered_seq(items)
         preds: Dict[int, str] = {}
-        for aid in range(1, META_AGENT_ID):
+        for aid in range(1, TOTAL_AGENTS_COUNT + 1):
             preds[aid] = self._predict_single_agent(aid, seq, bs_seq, "B")
-
-        ranked = sorted(
-            self.agents[: META_AGENT_ID - 1],
-            key=lambda a: (a.win_rate_pct(), a.total_wins - a.total_losses),
-            reverse=True,
-        )
-        top5 = ranked[:5]
-        vb_votes = sum(1 for a in top5 if preds.get(a.agent_id) == "B")
-        meta_side = "B" if vb_votes >= 3 else "S"
-        preds[META_AGENT_ID] = meta_side
         return preds
 
     def predict_side(self, items: List[Dict[str, Any]]) -> Tuple[str, int, int, int, int]:
@@ -996,10 +985,11 @@ class BotState:
             return "B", 55, 55, 55, 65
 
         preds = self.compute_all_agent_predictions(items)
-        side = preds.get(META_AGENT_ID, "B")
+        b_votes = sum(1 for value in preds.values() if value == "B")
+        side = "B" if b_votes >= (len(preds) / 2) else "S"
 
-        tot = float(TOTAL_AGENTS_COUNT)
-        b_cnt = sum(1 for v in preds.values() if v == "B")
+        tot = float(max(1, len(preds)))
+        b_cnt = b_votes
         maj = max(b_cnt, TOTAL_AGENTS_COUNT - b_cnt)
         wr = int(max(55, min(88, round(50 + (maj / tot) * 35))))
         ctwf = int(max(55, min(90, round((b_cnt / tot) * 100 if side == "B" else ((TOTAL_AGENTS_COUNT - b_cnt) / tot) * 100))))
@@ -1594,10 +1584,11 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
 
 
 def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
-    max_b_idx = max(0, len(state.block_steps) - 1)
+    """Advance each silent agent independently using its own signal and block state."""
     for ag in state.agents:
         if not ag.pending_issue or not _issue_matches(ag.pending_issue, latest_issue):
             continue
+
         p_side = ag.pending_side
         p_lvl = ag.pending_level
         p_in_range = ag.pending_in_range
@@ -1606,38 +1597,31 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
         won = (p_side == latest_bs)
         if won:
             ag.total_wins += 1
+            # A win always resets the signal counter, regardless of whether it was bet.
+            ag.level = 1
             if ag.waiting_for_5_wins:
+                # After a block has failed, count ALL wins (including outside-range wins).
                 ag.wait_5_wins += 1
                 if ag.wait_5_wins >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-                    target_b = min(max_b_idx, max(ag.block_index + 1, ag.pending_block_target))
-                    ag.block_index = target_b
-                    ag.level = 1
+                    ag.block_index = max(ag.block_index + 1, ag.pending_block_target)
                     ag.range_wins = 0
                     ag.waiting_for_5_wins = False
                     ag.wait_5_wins = 0
                     ag.pending_block_target = 0
-            else:
-                ag.level = 1
-                if p_in_range:
-                    ag.range_wins += 1
-                    if ag.range_wins >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-                        ag.reset_to_b1()
+            elif ag.block_index > 0 and p_in_range:
+                # Block 1 is the base block and never exits on five wins.
+                ag.range_wins += 1
+                if ag.range_wins >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+                    ag.reset_to_b1()
         else:
             ag.total_losses += 1
-            if ag.waiting_for_5_wins:
-                continue
-            next_l = p_lvl + 1
-            if p_in_range and next_l > state.level_max:
-                ag.level = 1
-                ag.range_wins = 0
-                if ag.block_index >= max_b_idx:
-                    ag.reset_to_b1()
-                else:
-                    ag.waiting_for_5_wins = True
-                    ag.wait_5_wins = 0
-                    ag.pending_block_target = min(max_b_idx, ag.block_index + 1)
-            else:
-                ag.level = next_l
+            # Signal numbering continues after a block failure; it does not reset.
+            ag.level = p_lvl + 1
+            if not ag.waiting_for_5_wins and p_in_range and p_lvl >= state.level_max:
+                # The first loss beyond the selected range fails this block.
+                ag.waiting_for_5_wins = True
+                ag.wait_5_wins = 0
+                ag.pending_block_target = ag.block_index + 1
 
 
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
@@ -1674,14 +1658,8 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                     f"{E_LOSS} LOSS \u2022 {short_issue} (Result: {latest_bs}) | {sig_ag_code} ({tag}) | B{state.current_block_number()} RangeWins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}",
                 )
 
-            dir_won = rev_won if state.bet_direction == "REVERSE" else sig_won
-            dir_prev_lvl = prev_rev_lvl if state.bet_direction == "REVERSE" else sig_lvl
-            sig_in_range = (state.level_min <= dir_prev_lvl <= state.level_max)
-
-            if dir_won:
-                await _apply_win_progression(app, "WINGO 30S", in_range=sig_in_range)
-            else:
-                await _apply_loss_progression(app, "WINGO 30S", dir_prev_lvl, in_range=sig_in_range)
+            # WINGO agent/block progression is maintained independently in
+            # _update_virtual_agents_on_result(); do not mutate shared global blocks here.
 
     pending = state.pending_bet
     if pending:
@@ -1756,7 +1734,9 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
 
     if chosen_agent is not None:
         side = agent_preds.get(chosen_agent.agent_id, "B")
-        active_ag_lvl = 1 if chosen_agent.waiting_for_5_wins else chosen_agent.level
+        # Keep the true signal number visible even while the agent is waiting
+        # for five wins after a failed block.
+        active_ag_lvl = chosen_agent.level
         state.current_level = active_ag_lvl
         state.rev_level = active_ag_lvl
         ag_code = (
@@ -1772,7 +1752,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
 
     sig_lvl = state.current_level
     bet_lvl = state.active_bet_level()
-    blk = state.current_block_number()
+    blk = (chosen_agent.block_index + 1) if chosen_agent is not None else state.current_block_number()
 
     if next_issue != state.last_sent_signal_issue:
         state.last_sent_signal_issue = next_issue
@@ -1808,9 +1788,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if not state.can_place_block_bet():
         return
 
-    if state.waiting_for_5_wins:
-        return
-
     if bet_lvl < state.level_min or bet_lvl > state.level_max:
         await _send_bet_log(
             app,
@@ -1819,16 +1796,19 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
         return
 
-    amt = state.step_amount_for_level(bet_lvl)
-    if state.virtual_balance < amt:
+    is_real_agent_bet = state.mode == "REAL" and (chosen_agent.block_index + 1) >= state.entry_block
+    amt = state.step_amount_for_level(bet_lvl, block_index=chosen_agent.block_index)
+    available_balance = state.real_balance if is_real_agent_bet else state.virtual_balance
+    if available_balance < amt:
         state.auto_bet_on = False
-        await _send_bet_log(app, f"{E_WARN} VIRTUAL balance insufficient. Auto-Bet stopped.")
+        balance_label = "REAL" if is_real_agent_bet else "VIRTUAL"
+        await _send_bet_log(app, f"{E_WARN} {balance_label} balance insufficient. Auto-Bet stopped.")
         return
 
     if BET_DELAY_SEC > 0:
         await asyncio.sleep(BET_DELAY_SEC)
 
-    if state.is_real_entry_active():
+    if is_real_agent_bet:
         print(f"[WINGO_TRY_BET] next={short_next} side={bet_side} lvl=L{bet_lvl} amt={amt} {ag_code}", flush=True)
         try:
             ok_bet, bet_msg = await asyncio.wait_for(
@@ -2629,10 +2609,21 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.range_label = raw
         state.level_min = l_min
         state.level_max = l_max
+        # Re-evaluate each agent against the newly selected range without
+        # resetting its signal counter or unrelated history.
+        for ag in state.agents:
+            if ag.level > l_max:
+                if not ag.waiting_for_5_wins:
+                    ag.waiting_for_5_wins = True
+                    ag.wait_5_wins = 0
+                    ag.pending_block_target = ag.block_index + 1
+            elif ag.waiting_for_5_wins and ag.level <= l_max:
+                ag.waiting_for_5_wins = False
+                ag.wait_5_wins = 0
+                ag.pending_block_target = 0
         state.waiting_for_5_wins = False
         state.signal_win_streak = 0
         state.block_wins_count = 0
-        state.locked_agent_id = None
         _close_submenus()
         await update.message.reply_text(
             f"Range updated: {state.range_label} (Range L{l_min}-L{l_max} | Locked agent reset)",
