@@ -3,6 +3,7 @@ import math
 import os
 import re
 import time
+import traceback
 from typing import Any, Dict, List, Optional, Tuple
 
 from aiohttp import web
@@ -1308,10 +1309,6 @@ def _maybe_flip_direction_on_next_block() -> str:
 
 
 def _sync_sniper_agent_vb_to_real_block() -> None:
-    """
-    When active sniper is running in REAL mode, maps REAL block_index (0 => R:B1, 1 => R:B2...)
-    directly to sniper agent's virtual block_index (5 => vB6, 6 => vB7, 7 => vB8...).
-    """
     if not state.sniper_active or state.sniper_agent_id is None:
         return
     ag = state.get_agent(state.sniper_agent_id)
@@ -1417,8 +1414,6 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         )
         return
 
-    # Advance active block on full range loss:
-    # e.g., vB6 / R:B1 lost -> next block is vB7 / R:B2 (and 5 wins on R:B2 / vB7 will reset & wait for next vB6 agent)
     next_r_idx = min(max_r_idx, state.block_index + 1)
     state.block_index = next_r_idx
     state.current_level = 1
@@ -1437,11 +1432,6 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
 
 
 def _record_block_win_and_check_reset(app_mode: str, in_range: bool = True) -> Tuple[str, bool]:
-    """
-    Returns (message_note, completed_5_wins_cycle).
-    Only counts wins inside the configured range (e.g., 2-4) toward the 5-win reset.
-    Outside-range rounds do not increment and do not wipe existing 5W progress.
-    """
     ag = state.get_agent(state.sniper_agent_id)
     vb_label = f" / vB{ag.block_index + 1}" if (state.sniper_active and ag) else ""
     if not in_range:
@@ -1468,11 +1458,6 @@ def _record_block_win_and_check_reset(app_mode: str, in_range: bool = True) -> T
 
 
 def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[VirtualAgentState]:
-    """
-    Settles each agent's virtual prediction for `latest_issue` using uncapped virtual block
-    progression on losses (vB1 -> vB2 -> ... -> vB6 -> vB7 -> vB8...) and 5-win rules.
-    Returns list of agents newly reaching vB6 (L1).
-    """
     newly_at_vb6: List[VirtualAgentState] = []
     for ag in state.agents:
         if not ag.pending_issue or not _issue_matches(ag.pending_issue, latest_issue):
@@ -1511,7 +1496,7 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[
                 next_l = p_lvl + 1
                 if next_l > state.level_max:
                     prev_vb = ag.block_index
-                    next_vb = prev_vb + 1  # uncapped: vB6 -> vB7 -> vB8...
+                    next_vb = prev_vb + 1
                     ag.wins_in_block = 0
                     ag.level = 1
                     ag.block_index = next_vb
@@ -1540,7 +1525,7 @@ async def _sync_sniper_with_virtual_agents(
             state.sniper_active = True
             state.sniper_agent_id = chosen.agent_id
             state.sniper_last_vb_idx = chosen.block_index
-            state.block_index = 0  # vB6 -> REAL B1
+            state.block_index = 0
             state.current_level = 1
             state.rev_level = 1
             state.block_wins_count = 0
@@ -2681,69 +2666,4 @@ async def _trx_signal_webhook(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
 
     kind = str(body.get("kind") or body.get("event") or "signal").strip().lower()
-    raw_text = str(body.get("raw_text") or "")
-
-    if kind == "win" or (raw_text and _is_trx_win_message(raw_text)):
-        if not state.trx_armed_by_win or state.trx_has_active_signal:
-            state.trx_armed_by_win = True
-            state.trx_has_active_signal = False
-            state.trx_win_queue.put_nowait(time.time())
-        return web.json_response({"ok": True, "event": "win", "active_game": state.active_game})
-
-    if raw_text and _is_trx_waiting_message(raw_text):
-        if state.trx_has_active_signal:
-            state.trx_has_active_signal = False
-            state.trx_loss_queue.put_nowait(time.time())
-        return web.json_response({"ok": True, "event": "waiting_loss", "active_game": state.active_game})
-
-    suffix = "".join(ch for ch in str(body.get("issue_suffix") or body.get("issue") or "") if ch.isdigit())
-    side = str(body.get("side") or "").strip().upper()
-
-    if (not suffix or side not in ("B", "S")) and raw_text:
-        parsed = _parse_trx_signal_text(raw_text)
-        if parsed:
-            suffix, side = parsed
-
-    if not suffix or side not in ("B", "S"):
-        return web.json_response({"ok": False, "error": "missing issue_suffix or side"}, status=400)
-
-    if state.trx_has_active_signal:
-        state.trx_has_active_signal = False
-        state.trx_loss_queue.put_nowait(time.time())
-    if state.trx_armed_by_win:
-        state.trx_has_active_signal = True
-    state.trx_signal_queue.put_nowait({
-        "issue_suffix": suffix,
-        "side": side,
-        "received_at": time.time(),
-    })
-    return web.json_response({"ok": True, "suffix": suffix, "side": side, "active_game": state.active_game})
-
-
-async def _run_all() -> None:
-    if not AUTO_BET_BOT_TOKEN:
-        raise RuntimeError("Missing AUTO_BET_BOT_TOKEN / BOT_TOKEN environment variable.")
-
-    app = Application.builder().token(AUTO_BET_BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("login", cmd_login))
-    app.add_handler(CommandHandler("balance", cmd_balance))
-    app.add_handler(CommandHandler("info", cmd_info))
-    app.add_handler(CommandHandler("agents", cmd_agents))
-    app.add_handler(CommandHandler("real", cmd_real))
-    app.add_handler(CommandHandler("virtual", cmd_virtual))
-    app.add_handler(CommandHandler("follow", cmd_follow))
-    app.add_handler(CommandHandler("reverse", cmd_reverse))
-    app.add_handler(CommandHandler("trxsrc", cmd_trxsrc))
-    app.add_handler(CommandHandler("startbet", cmd_autobet_on))
-    app.add_handler(CommandHandler("stopbet", cmd_autobet_off))
-    app.add_handler(CallbackQueryHandler(on_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_message))
-
-    port = int(os.getenv("PORT", "10000"))
-    web_app = web.Application()
-    web_app.router.add_get("/", _health_handler)
-    web_app.router.add_get("/health", _health_handler)
-    web_app.router.add_post("/trx-signal", _trx_signal_webhook)
-    runner = web.AppRunner(web_app)
-    await runner.setup()
+    
