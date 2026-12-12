@@ -398,7 +398,6 @@ class BotState:
         self.mode_menu_open: bool = False
         self.range_menu_open: bool = False
         self.entry_menu_open: bool = False
-        self.more_menu_open: bool = False
 
         self.entry_block: int = DEFAULT_ENTRY_BLOCK
         self.real_block_count: int = 4
@@ -923,7 +922,6 @@ def _close_submenus() -> None:
     state.mode_menu_open = False
     state.range_menu_open = False
     state.entry_menu_open = False
-    state.more_menu_open = False
 
 
 def _reply_keyboard() -> ReplyKeyboardMarkup:
@@ -939,8 +937,9 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
     if state.range_menu_open:
         return ReplyKeyboardMarkup(
             [
-                ["1-3", "2-4", "3-5"],
-                ["4-6", "5-7", "Back"],
+                ["1-3", "2-4"],
+                ["3-5", "4-6"],
+                ["5-7", "Back"],
             ],
             resize_keyboard=True,
         )
@@ -948,38 +947,37 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
     if state.entry_menu_open:
         return ReplyKeyboardMarkup(
             [
-                ["B3", "B4", "B5", "B6"],
-                ["B7", "B8", "B9", "Back"],
-            ],
-            resize_keyboard=True,
-        )
-
-    if state.more_menu_open:
-        src_btn = f"SigSrc: {state.active_trx_source_info()['short']}"
-        dir_btn = f"Sig: {state.bet_direction}"
-        flip_btn = "Flip2B: ON" if state.auto_flip_2blocks else "Flip2B: OFF"
-        b0_btn = "B0: ON" if state.b0_gate_on else "B0: OFF"
-        tgt_btn = "Target: OFF" if state.target_balance is None else f"Target: {state.target_balance:,.0f}"
-        split_btn = "Split: ON" if state.split_active else "Split: OFF"
-        return ReplyKeyboardMarkup(
-            [
-                [src_btn, dir_btn, flip_btn],
-                [b0_btn, tgt_btn, split_btn],
-                ["Login", "Rebalance", "Reset", "Back"],
+                ["B3", "B4"],
+                ["B5", "B6"],
+                ["B7", "B8"],
+                ["B9", "Back"],
             ],
             resize_keyboard=True,
         )
 
     trx_btn = "TRX [Active]" if state.active_game == "TRX" else "TRX"
     wingo_btn = "WINGO [Active]" if state.active_game == "WINGO" else "WINGO"
+    src_btn = f"SigSrc: {state.active_trx_source_info()['short']}"
     blk_cnt_btn = f"Blocks: {state.real_block_count}"
     entry_btn = f"Entry: B{state.entry_block}"
+    dir_btn = f"Sig: {state.bet_direction}"
+    flip_btn = "Flip2B: ON" if state.auto_flip_2blocks else "Flip2B: OFF"
+    b0_btn = "B0: ON" if state.b0_gate_on else "B0: OFF"
+    tgt_btn = "Target: OFF" if state.target_balance is None else f"Target: {state.target_balance:,.0f}"
+    split_btn = "Split: ON" if state.split_active else "Split: OFF"
 
     return ReplyKeyboardMarkup(
         [
-            ["Start", "Stop", "Info", "Balance"],
-            [trx_btn, wingo_btn, blk_cnt_btn, entry_btn],
-            ["Range", "Mode", "Agents", "More"],
+            ["Start", "Stop"],
+            ["Info", "Balance"],
+            [trx_btn, wingo_btn],
+            [blk_cnt_btn, entry_btn],
+            ["Range", "Mode"],
+            ["Agents", src_btn],
+            [dir_btn, flip_btn],
+            [b0_btn, tgt_btn],
+            [split_btn, "Rebalance"],
+            ["Login", "Reset"],
         ],
         resize_keyboard=True,
     )
@@ -1076,7 +1074,7 @@ async def _set_block_count(update: Update, count: Optional[int] = None) -> None:
     if count in (3, 4):
         state.real_block_count = int(count)
     else:
-        state.real_block_count = 3 if state.real_block_count == 4 else 4
+        state.real_block_count = 3 if int(state.real_block_count) == 4 else 4
 
     bal = state.split_working_balance()
     state.block_steps = _compute_block_steps_from_balance(bal, state.real_block_count)
@@ -2400,11 +2398,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.message.reply_text(f"Login failed: {msg}", reply_markup=_reply_keyboard())
         return
 
-    if low == "more":
-        _close_submenus()
-        state.more_menu_open = True
-        await update.message.reply_text("More Options:", reply_markup=_reply_keyboard())
-    elif low == "mode":
+    if low == "mode":
         _close_submenus()
         state.mode_menu_open = True
         await update.message.reply_text(
@@ -2427,9 +2421,9 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             reply_markup=_reply_keyboard(),
         )
     elif low.startswith("blocks:") or low.startswith("block") or low in ("3 blocks", "4 blocks", "blocks 3", "blocks 4"):
-        if "3" in low and "4" not in low:
+        if low.endswith(": 3") or low.endswith(":3") or low in ("3 blocks", "blocks 3"):
             await _set_block_count(update, 3)
-        elif "4" in low and "3" not in low:
+        elif low.endswith(": 4") or low.endswith(":4") or low in ("4 blocks", "blocks 4"):
             await _set_block_count(update, 4)
         else:
             await _set_block_count(update, None)
