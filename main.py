@@ -2420,11 +2420,10 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"Select or type Entry Block (Current: B{state.entry_block}):",
             reply_markup=_reply_keyboard(),
         )
-    elif low.startswith("blocks:") or low.startswith("block") or low in ("3 blocks", "4 blocks", "blocks 3", "blocks 4"):
-        if low.endswith(": 3") or low.endswith(":3") or low in ("3 blocks", "blocks 3"):
-            await _set_block_count(update, 3)
-        elif low.endswith(": 4") or low.endswith(":4") or low in ("4 blocks", "blocks 4"):
-            await _set_block_count(update, 4)
+    elif low.startswith("blocks") or low.startswith("block") or low in ("3 blocks", "4 blocks", "blocks 3", "blocks 4"):
+        digits_in_msg = re.findall(r"\d+", low)
+        if digits_in_msg and digits_in_msg[-1] in ("3", "4"):
+            await _set_block_count(update, int(digits_in_msg[-1]))
         else:
             await _set_block_count(update, None)
     elif re.fullmatch(r"b\d+", low):
