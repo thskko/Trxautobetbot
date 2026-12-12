@@ -593,8 +593,8 @@ class BotState:
 
     def step_amount_for_level(self, lvl: int) -> float:
         """
-        လက်ရှိ Block (block_index) ၏ Level 3 ခု [L1, L2, L3] ထဲမှ
-        သက်ဆိုင်ရာ Martingale ပမာဏကို ပြန်ပေးသည်။
+        Range (ဥပမာ 2-4) အတွင်း စထိုးသည့် lvl == level_min (ဥပမာ L2) တွင်
+        လက်ရှိ Block ၏ L1 (row[0]) ပမာဏမှ စတင်ပြီး range ထဲ ဆက်တက်ပါက row[1], row[2] သုံးသည်။
         """
         if not self.block_steps:
             self.block_steps = _compute_block_steps_from_balance(
@@ -602,10 +602,10 @@ class BotState:
             )
         b_idx = max(0, min(len(self.block_steps) - 1, self.block_index))
         row = self.block_steps[b_idx]
-        idx = max(0, int(lvl) - 1)
-        if idx < len(row):
-            return float(row[idx])
-        extra = idx - (len(row) - 1)
+        rel_step = max(0, int(lvl) - int(self.level_min))
+        if rel_step < len(row):
+            return float(row[rel_step])
+        extra = rel_step - (len(row) - 1)
         return float(row[-1] * (2 ** extra))
 
     @staticmethod
@@ -1494,9 +1494,8 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     if not in_range:
         return
 
-    max_lvl_in_block = min(state.level_max, len(LEVEL_3_MULTS))
     next_lvl = prev_lvl + 1
-    if next_lvl <= max_lvl_in_block:
+    if next_lvl <= state.level_max:
         state.current_level = next_lvl
         state.rev_level = next_lvl
         return
@@ -1513,7 +1512,7 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         state.resume_b1_after_5_wins = True
         await _send_bet_log(
             app,
-            f"{E_WAIT} [{game_tag}] B0 loss up to L{max_lvl_in_block} completed! "
+            f"{E_WAIT} [{game_tag}] B0 loss up to L{state.level_max} completed! "
             f"Waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins before B1 (L1).",
         )
         return
@@ -1533,7 +1532,7 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         details = _apply_rebalance_for_balance(bal)
         await _send_bet_log(
             app,
-            f"{E_WARN} [{game_tag}] Max Block B{max_idx + 1} (L{max_lvl_in_block}) lost!{flip_note} "
+            f"{E_WARN} [{game_tag}] Max Block B{max_idx + 1} (L{state.level_max}) lost!{flip_note} "
             f"Resetting to B1 (L1) & rebalanced:\n{details}",
         )
         return
@@ -1545,7 +1544,7 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
 
     await _send_bet_log(
         app,
-        f"{E_WARN} [{game_tag}] B{state.current_block_number()} (up to L{max_lvl_in_block}) lost!{flip_note} "
+        f"{E_WARN} [{game_tag}] B{state.current_block_number()} (up to L{state.level_max}) lost!{flip_note} "
         f"Waiting {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins (0/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}) before advancing to B{next_b_idx + 1} (L1).",
     )
 
@@ -1553,7 +1552,8 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
 def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
     """
     Agent ၁,၀၀၀ တစ်ကောင်ချင်းစီ၏ silent bet ရလဒ်ကို တွက်ချက်သည်:
-    - Range (ဥပမာ 2-4) အတွင်း နိုင်ရင် level = 1 ပြန်ချပြီး range_wins += 1; range_wins >= 5 ဆို Block 1 (B1, L1) ပြန်ဆင်းသည်။
+    - L1 မှာ ရှုံးရင် L2 တက်ပြီး Range (ဥပမာ 2-4) ထဲ ဝင်လာသည်။
+    - Range အတွင်း နိုင်ရင် level = 1 ပြန်ချပြီး range_wins += 1; range_wins >= 5 ဆို Block 1 (B1, L1) ပြန်ဆင်းသည်။
     - Range အတွင်း ရှုံးပြီး level_max (ဥပမာ 4 -> 5) ကျော်သွားရင် block တစ်ခုရှုံးပြီး waiting_for_5_wins = True ဖြင့် နောက် block တက်ရန် 5 win စောင့်သည်။
     - waiting_for_5_wins ဖြစ်နေချိန် (range ဘယ်လောက်မှာ နိုင်နေပါစေ) 5 win ပြည့်တာနဲ့ နောက် block တက်ပြီး level = 1 ပြန်စသည်။
     """
@@ -1589,19 +1589,20 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
             ag.total_losses += 1
             if ag.waiting_for_5_wins:
                 continue
-            if p_in_range:
-                next_l = p_lvl + 1
-                if next_l > state.level_max:
-                    ag.level = 1
-                    ag.range_wins = 0
-                    if ag.block_index >= max_b_idx:
-                        ag.reset_to_b1()
-                    else:
-                        ag.waiting_for_5_wins = True
-                        ag.wait_5_wins = 0
-                        ag.pending_block_target = min(max_b_idx, ag.block_index + 1)
+            next_l = p_lvl + 1
+            if p_in_range and next_l > state.level_max:
+                # Range (ဥပမာ 2-4) မှာ L4 ရှုံးပြီး L5 ရောက်သွားပြီ -> block ရှုံးပြီး 5 win စောင့်ကာ နောက် block တက်မည်
+                ag.level = 1
+                ag.range_wins = 0
+                if ag.block_index >= max_b_idx:
+                    ag.reset_to_b1()
                 else:
-                    ag.level = next_l
+                    ag.waiting_for_5_wins = True
+                    ag.wait_5_wins = 0
+                    ag.pending_block_target = min(max_b_idx, ag.block_index + 1)
+            else:
+                # L1 -> L2 -> L3 -> L4 တက်သည်
+                ag.level = next_l
 
 
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
