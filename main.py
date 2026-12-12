@@ -1327,7 +1327,9 @@ def _sync_sniper_agent_vb_to_real_block() -> None:
     state.sniper_last_vb_idx = ag.block_index
 
 
-async def _apply_win_progression(app: Application, game_tag: str) -> None:
+async def _apply_win_progression(app: Application, game_tag: str, allow_5w_advance: bool = True) -> None:
+    if not allow_5w_advance:
+        return
     if state.waiting_for_5_wins:
         state.signal_win_streak += 1
         if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
@@ -1358,8 +1360,12 @@ async def _apply_win_progression(app: Application, game_tag: str) -> None:
             )
 
 
-async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int) -> None:
+async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int, in_range: bool = True) -> None:
     if prev_lvl < state.level_max:
+        return
+
+    # Crucial fix: outside-range rounds must NEVER reset block_wins_count or advance real block progression
+    if not in_range:
         return
 
     if state.mode == "REAL" and state.b0_gate_on and not state.block_armed_by_loss:
@@ -1624,11 +1630,12 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
 
             dir_won = rev_won if state.bet_direction == "REVERSE" else sig_won
             dir_prev_lvl = prev_rev_lvl if state.bet_direction == "REVERSE" else sig_lvl
+            sig_in_range = (state.level_min <= dir_prev_lvl <= state.level_max)
 
             if dir_won:
-                await _apply_win_progression(app, "WINGO 30S")
+                await _apply_win_progression(app, "WINGO 30S", allow_5w_advance=sig_in_range)
             else:
-                await _apply_loss_progression(app, "WINGO 30S", dir_prev_lvl)
+                await _apply_loss_progression(app, "WINGO 30S", dir_prev_lvl, in_range=sig_in_range)
 
     pending = state.pending_bet
     completed_5w_reset = False
@@ -1666,7 +1673,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 state.net_pnl = round(state.net_pnl - amt, 2)
                 state.losses += 1
                 lvl_note = ""
-                if bet_lvl >= state.level_max:
+                if bet_lvl >= state.level_max and in_rng:
                     state.block_wins_count = 0
                     lvl_note = f"\n{E_WARN} Full block (up to L{state.level_max}) lost -> 5W count reset to 0/5."
                 await _send_bet_log(
@@ -1876,19 +1883,20 @@ async def _handle_trx_channel_win(app: Application) -> None:
             f"{E_WIN} WIN [TRX | {mode} | {bet_dir}] \u2022 {suffix} (L{win_lvl} -> L1) | +{payout:.2f}\n"
             f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{extra_note}",
         )
-        await _apply_win_progression(app, "TRX")
+        await _apply_win_progression(app, "TRX", allow_5w_advance=in_rng)
         await _check_auto_rebalance_10pct(app)
         await _check_and_stop_if_target_reached(app, "TRX")
     elif open_step:
         win_lvl = int(open_step.get("level", state.active_bet_level()))
         suffix = str(open_step.get("suffix", "-"))
+        in_rng = bool(open_step.get("in_range", state.level_min <= win_lvl <= state.level_max))
         state.current_level = 1
         state.rev_level = 1
         await _send_bet_log(
             app,
             f"{E_WIN} WIN [TRX | {state.mode} | {state.bet_direction}] \u2022 {suffix} (L{win_lvl} -> L1)",
         )
-        await _apply_win_progression(app, "TRX")
+        await _apply_win_progression(app, "TRX", allow_5w_advance=in_rng)
         await _check_and_stop_if_target_reached(app, "TRX")
     else:
         state.current_level = 1
@@ -1913,6 +1921,7 @@ async def _settle_previous_trx_step_as_loss_if_any(app: Application) -> None:
         bet_dir = str(open_bet["direction"])
         suffix = str(open_bet["suffix"])
         prev_lvl = int(open_bet["level"])
+        in_rng = bool(open_bet.get("in_range", state.level_min <= prev_lvl <= state.level_max))
 
         state.net_pnl = round(state.net_pnl - amt, 2)
         state.losses += 1
@@ -1925,10 +1934,11 @@ async def _settle_previous_trx_step_as_loss_if_any(app: Application) -> None:
             f"{E_LOSS} LOSS [TRX | {mode} | {bet_dir}] \u2022 {suffix} (L{prev_lvl} -> L{next_lvl}) | -{amt:.2f}\n"
             f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
         )
-        await _apply_loss_progression(app, "TRX", prev_lvl)
+        await _apply_loss_progression(app, "TRX", prev_lvl, in_range=in_rng)
     elif open_step:
         prev_lvl = int(open_step.get("level", state.active_bet_level()))
         suffix = str(open_step.get("suffix", "-"))
+        in_rng = bool(open_step.get("in_range", state.level_min <= prev_lvl <= state.level_max))
         next_lvl = max(1, prev_lvl + 1)
         state.current_level = next_lvl
         state.rev_level = next_lvl
@@ -1936,7 +1946,7 @@ async def _settle_previous_trx_step_as_loss_if_any(app: Application) -> None:
             app,
             f"{E_LOSS} LOSS [TRX | {state.mode} | {state.bet_direction}] \u2022 {suffix} (L{prev_lvl} -> L{next_lvl})",
         )
-        await _apply_loss_progression(app, "TRX", prev_lvl)
+        await _apply_loss_progression(app, "TRX", prev_lvl, in_range=in_rng)
 
 
 async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) -> None:
@@ -1974,10 +1984,13 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
     if not state.auto_bet_on:
         return
 
+    in_rng = (state.level_min <= bet_lvl <= state.level_max)
+
     state.trx_open_step = {
         "suffix": suffix,
         "side": bet_side,
         "level": bet_lvl,
+        "in_range": in_rng,
     }
 
     if not state.can_place_block_bet():
@@ -1990,7 +2003,7 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
         )
         return
 
-    if bet_lvl < state.level_min or bet_lvl > state.level_max:
+    if not in_rng:
         await _send_bet_log(
             app,
             f"{E_WAIT} [TRX | {state.mode} | {state.bet_direction}] \u2022 {suffix} \u2014 L{bet_lvl} (Sig:{raw_side}{sig_lvl} -> Bet:{bet_side}{bet_lvl}) | Outside Range {state.range_label}",
@@ -2734,62 +2747,3 @@ async def _run_all() -> None:
     web_app.router.add_post("/trx-signal", _trx_signal_webhook)
     runner = web.AppRunner(web_app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    print(f"[BOOT] Web server listening on port {port}.", flush=True)
-
-    await app.initialize()
-    await app.start()
-    await app.bot.delete_webhook(drop_pending_updates=True)
-    if app.updater:
-        await app.updater.start_polling(drop_pending_updates=True)
-
-    login_note = ""
-    if BOT_USERNAME and BOT_PASSWORD:
-        ok_login, login_msg = await state.client.login(BOT_USERNAME, BOT_PASSWORD)
-        login_note = f"\nAuto-Login ({BOT_USERNAME}): {'OK' if ok_login else f'FAIL ({login_msg})'}"
-        if ok_login and state.mode == "REAL":
-            ok_bal, bal_val, _ = await _fetch_real_balance_cached(force=True)
-            if ok_bal:
-                state.block_steps = _compute_block_steps_from_balance(bal_val, state.real_block_count)
-                state.last_rebalance_balance = bal_val
-        print(f"[BOOT_LOGIN] user={BOT_USERNAME} ok={ok_login} msg={login_msg!r}", flush=True)
-
-    if state.auto_bet_on:
-        state.reset_sniper_cycle(reset_sniper_agent_to_vb1=False)
-        if state.mode == "REAL":
-            state.block_armed_by_loss = not state.b0_gate_on
-        if state.active_game == "TRX":
-            state.reset_trx_cycle(require_initial_win=True)
-        extra = f" | {state.active_trx_source_info()['short']} | Waiting for 1st WIN" if state.active_game == "TRX" else ""
-        await _send_bet_log(
-            app,
-            f"{E_ROBOT} Bot Restarted & Auto-Bet STARTED ({state.active_game} | {state.mode} | Blocks:{state.real_block_count} | Range {state.range_label}){extra}{login_note}",
-        )
-
-    wingo_task = asyncio.create_task(_wingo_poll_loop(app))
-    trx_task = asyncio.create_task(_trx_signal_dispatcher_loop(app))
-    telethon_task = asyncio.create_task(_telethon_listener_loop())
-
-    try:
-        while True:
-            await asyncio.sleep(3600)
-    finally:
-        wingo_task.cancel()
-        trx_task.cancel()
-        telethon_task.cancel()
-        if app.updater:
-            await app.updater.stop()
-        await app.stop()
-        await app.shutdown()
-        if _signal_bot is not None:
-            try:
-                await _signal_bot.shutdown()
-            except Exception:
-                pass
-        await state.client.close()
-        await runner.cleanup()
-
-
-if __name__ == "__main__":
-    asyncio.run(_run_all())
