@@ -522,7 +522,6 @@ class BotState:
                 and cur_ag.range_wins == 0
                 and cur_ag.level == 1
             ):
-                # 5 win ပြည့်ပြီး Block 1 ပြန်ဆင်းသွားပြီ -> ကိုယ်နဲ့ မဆိုင်တော့ဘဲ lock ဖြုတ်သည်
                 self.locked_agent_id = None
             else:
                 return cur_ag, [cur_ag], "LOCKED"
@@ -657,7 +656,7 @@ class BotState:
     def _predict_single_agent(self, agent_id: int, seq: List[int], bs_seq: List[str], meta_side: str) -> str:
         n = len(bs_seq)
         if n == 0:
-            return "B"
+            return "B" if (agent_id % 2 == 0) else "S"
         last_bs = bs_seq[-1]
         opp_bs = "S" if last_bs == "B" else "B"
 
@@ -676,48 +675,52 @@ class BotState:
         if kind == "meta":
             return meta_side
 
+        raw_pred: str = last_bs
+
         if kind == "base":
             bid = int(spec.get("base_id", 1))
             if bid == 1:
-                return last_bs
-            if bid == 2:
-                return last_bs if _streak_len() >= 2 else opp_bs
-            if bid == 3:
-                return last_bs if _streak_len() >= 3 else opp_bs
-            if bid == 4:
+                raw_pred = last_bs
+            elif bid == 2:
+                raw_pred = last_bs if _streak_len() >= 2 else opp_bs
+            elif bid == 3:
+                raw_pred = last_bs if _streak_len() >= 3 else opp_bs
+            elif bid == 4:
                 w = bs_seq[-5:]
-                return "B" if w.count("B") >= w.count("S") else "S"
-            if bid == 5:
+                raw_pred = "B" if w.count("B") >= w.count("S") else "S"
+            elif bid == 5:
                 w = bs_seq[-10:]
-                return "B" if w.count("B") >= w.count("S") else "S"
-            if bid == 6:
+                raw_pred = "B" if w.count("B") >= w.count("S") else "S"
+            elif bid == 6:
                 w = bs_seq[-8:]
                 sb = sum((0.85 ** (len(w) - 1 - i)) for i, x in enumerate(w) if x == "B")
                 ss = sum((0.85 ** (len(w) - 1 - i)) for i, x in enumerate(w) if x == "S")
-                return "B" if sb >= ss else "S"
-            if bid == 7:
-                return opp_bs
-            if bid == 8:
-                return opp_bs if _streak_len() >= 2 else last_bs
-            if bid == 9:
-                return opp_bs if _streak_len() >= 3 else last_bs
-            if bid == 10:
-                return opp_bs if _streak_len() >= 4 else last_bs
-            if bid == 11:
+                raw_pred = "B" if sb >= ss else "S"
+            elif bid == 7:
+                raw_pred = opp_bs
+            elif bid == 8:
+                raw_pred = opp_bs if _streak_len() >= 2 else last_bs
+            elif bid == 9:
+                raw_pred = opp_bs if _streak_len() >= 3 else last_bs
+            elif bid == 10:
+                raw_pred = opp_bs if _streak_len() >= 4 else last_bs
+            elif bid == 11:
                 w = bs_seq[-10:]
                 br = w.count("B") / max(1, len(w))
-                return "S" if br >= 0.70 else ("B" if br <= 0.30 else opp_bs)
-            if bid == 12:
+                raw_pred = "S" if br >= 0.70 else ("B" if br <= 0.30 else opp_bs)
+            elif bid == 12:
                 w = bs_seq[-20:]
                 br = w.count("B") / max(1, len(w))
-                return "S" if br >= 0.65 else ("B" if br <= 0.35 else last_bs)
-            if bid == 13:
-                return opp_bs
-            if bid == 14:
+                raw_pred = "S" if br >= 0.65 else ("B" if br <= 0.35 else last_bs)
+            elif bid == 13:
+                raw_pred = opp_bs
+            elif bid == 14:
                 if n >= 3 and bs_seq[-2] == bs_seq[-3] and bs_seq[-1] != bs_seq[-2]:
-                    return last_bs
-                return opp_bs
-            if bid == 15:
+                    raw_pred = last_bs
+                else:
+                    raw_pred = opp_bs
+            elif bid == 15:
+                raw_pred = opp_bs
                 if n >= 3:
                     pat = bs_seq[-2:]
                     cb = cs = 0
@@ -728,9 +731,9 @@ class BotState:
                             else:
                                 cs += 1
                     if cb != cs:
-                        return "B" if cb > cs else "S"
-                return opp_bs
-            if bid == 16:
+                        raw_pred = "B" if cb > cs else "S"
+            elif bid == 16:
+                raw_pred = last_bs
                 if n >= 4:
                     pat = bs_seq[-3:]
                     cb = cs = 0
@@ -741,9 +744,9 @@ class BotState:
                             else:
                                 cs += 1
                     if cb != cs:
-                        return "B" if cb > cs else "S"
-                return last_bs
-            if bid == 17:
+                        raw_pred = "B" if cb > cs else "S"
+            elif bid == 17:
+                raw_pred = opp_bs
                 if n >= 5:
                     pat = bs_seq[-4:]
                     cb = cs = 0
@@ -754,15 +757,16 @@ class BotState:
                             else:
                                 cs += 1
                     if cb != cs:
-                        return "B" if cb > cs else "S"
-                return opp_bs
-            if bid == 18:
+                        raw_pred = "B" if cb > cs else "S"
+            elif bid == 18:
                 if n >= 6:
                     half = bs_seq[-3:]
                     mirrored = ["S" if x == "B" else "B" for x in reversed(half)]
-                    return mirrored[0]
-                return opp_bs
-            if bid == 19:
+                    raw_pred = mirrored[0]
+                else:
+                    raw_pred = opp_bs
+            elif bid == 19:
+                raw_pred = last_bs
                 if len(seq) >= 2:
                     ld = seq[-1]
                     cb = cs = 0
@@ -773,162 +777,202 @@ class BotState:
                             else:
                                 cs += 1
                     if cb != cs:
-                        return "B" if cb > cs else "S"
-                return last_bs
-            if bid == 20:
-                return "B" if (sum(seq[-3:]) % 2 == 0) else "S"
-            if bid == 21:
+                        raw_pred = "B" if cb > cs else "S"
+            elif bid == 20:
+                raw_pred = "B" if (sum(seq[-3:]) % 2 == 0) else "S"
+            elif bid == 21:
                 w = seq[-5:]
-                return "S" if (sum(w) / max(1, len(w))) >= 4.5 else "B"
-            if bid == 22:
+                raw_pred = "S" if (sum(w) / max(1, len(w))) >= 4.5 else "B"
+            elif bid == 22:
                 primes = {2, 3, 5, 7}
                 w = seq[-8:]
                 p_cnt = sum(1 for d in w if d in primes)
-                return "B" if p_cnt >= (len(w) - p_cnt) else "S"
-            if bid == 23:
+                raw_pred = "B" if p_cnt >= (len(w) - p_cnt) else "S"
+            elif bid == 23:
                 ld = seq[-1] if seq else 5
                 if ld in (0, 1):
-                    return "B"
-                if ld in (8, 9):
-                    return "S"
-                return opp_bs
-            if bid == 24:
+                    raw_pred = "B"
+                elif ld in (8, 9):
+                    raw_pred = "S"
+                else:
+                    raw_pred = opp_bs
+            elif bid == 24:
                 w = seq[-6:]
                 odd_big = sum(1 for d in w if d >= 5 and d % 2 == 1)
                 even_small = sum(1 for d in w if d < 5 and d % 2 == 0)
-                return "S" if odd_big >= even_small else "B"
-            if bid == 25:
+                raw_pred = "S" if odd_big >= even_small else "B"
+            elif bid == 25:
                 w = bs_seq[-12:]
                 sb = sum((0.9 ** (len(w) - 1 - i)) for i, x in enumerate(w) if x == "B")
                 ss = sum((0.9 ** (len(w) - 1 - i)) for i, x in enumerate(w) if x == "S")
-                return "S" if sb > ss + 0.6 else ("B" if ss > sb + 0.6 else opp_bs)
-            if bid == 26:
+                raw_pred = "S" if sb > ss + 0.6 else ("B" if ss > sb + 0.6 else opp_bs)
+            elif bid == 26:
                 acc = 0.0
                 for i, d in enumerate(seq[-15:]):
                     acc = math.tanh(0.65 * acc + ((d - 4.5) / 4.5) * (0.8 + 0.1 * (i % 5)))
-                return "B" if acc >= 0 else "S"
-            if bid == 27:
+                raw_pred = "B" if acc >= 0 else "S"
+            elif bid == 27:
                 w = bs_seq[-20:]
                 p_b = (w.count("B") + 2) / (len(w) + 4)
-                return "S" if p_b >= 0.56 else ("B" if p_b <= 0.44 else last_bs)
-            if bid == 28:
+                raw_pred = "S" if p_b >= 0.56 else ("B" if p_b <= 0.44 else last_bs)
+            elif bid == 28:
                 w = bs_seq[-10:]
                 p = w.count("B") / max(1, len(w))
                 ent = -(p * math.log2(p) + (1 - p) * math.log2(1 - p)) if 0 < p < 1 else 0.0
-                return last_bs if ent < 0.72 else opp_bs
-            w = [1.0 if x == "B" else -1.0 for x in bs_seq[-20:]]
-            mean = sum(w) / max(1, len(w))
-            var = sum((x - mean) ** 2 for x in w) / max(1, len(w))
-            std = math.sqrt(var) if var > 0 else 1.0
-            z = mean / std
-            if z >= 0.85:
-                return "S"
-            if z <= -0.85:
-                return "B"
-            return opp_bs
-
-        fam = str(spec["fam"])
-        w1 = int(spec["w1"])
-        w2 = int(spec["w2"])
-        k_len = int(spec["k"])
-        thr = float(spec["thr"])
-        decay = float(spec["decay"])
-        tie = int(spec["tie"])
-        mod_div = int(spec.get("mod_div", 2))
-        if tie == 0:
-            fallback = last_bs
-        elif tie == 1:
-            fallback = opp_bs
-        elif tie == 2:
-            fallback = "B" if (agent_id + n) % 2 == 0 else "S"
-        elif tie == 3:
-            fallback = "S" if (agent_id + n) % 2 == 0 else "B"
-        elif tie == 4:
-            fallback = "B" if (sum(seq[-3:]) % mod_div) < (mod_div / 2.0) else "S"
+                raw_pred = last_bs if ent < 0.72 else opp_bs
+            else:
+                w = [1.0 if x == "B" else -1.0 for x in bs_seq[-20:]]
+                mean = sum(w) / max(1, len(w))
+                var = sum((x - mean) ** 2 for x in w) / max(1, len(w))
+                std = math.sqrt(var) if var > 0 else 1.0
+                z = mean / std
+                if z >= 0.85:
+                    raw_pred = "S"
+                elif z <= -0.85:
+                    raw_pred = "B"
+                else:
+                    raw_pred = opp_bs
         else:
-            fallback = "S" if (sum(seq[-3:]) % mod_div) < (mod_div / 2.0) else "B"
+            fam = str(spec["fam"])
+            w1 = int(spec["w1"])
+            w2 = int(spec["w2"])
+            k_len = int(spec["k"])
+            thr = float(spec["thr"])
+            decay = float(spec["decay"])
+            tie = int(spec["tie"])
+            mod_div = int(spec.get("mod_div", 2))
+            if tie == 0:
+                fallback = last_bs
+            elif tie == 1:
+                fallback = opp_bs
+            elif tie == 2:
+                fallback = "B" if (agent_id + n) % 2 == 0 else "S"
+            elif tie == 3:
+                fallback = "S" if (agent_id + n) % 2 == 0 else "B"
+            elif tie == 4:
+                fallback = "B" if (sum(seq[-3:]) % mod_div) < (mod_div / 2.0) else "S"
+            else:
+                fallback = "S" if (sum(seq[-3:]) % mod_div) < (mod_div / 2.0) else "B"
 
-        if fam == "streak_follow":
-            return last_bs if _streak_len() >= k_len else fallback
-        if fam == "streak_break":
-            return opp_bs if _streak_len() >= k_len else fallback
-        if fam == "maj_trend":
-            win_slice = bs_seq[-w2:]
-            br = win_slice.count("B") / max(1, len(win_slice))
-            if br >= thr:
-                return "B"
-            if br <= (1.0 - thr):
-                return "S"
-            return fallback
-        if fam == "maj_rev":
-            win_slice = bs_seq[-w2:]
-            br = win_slice.count("B") / max(1, len(win_slice))
-            if br >= thr:
-                return "S"
-            if br <= (1.0 - thr):
-                return "B"
-            return fallback
-        if fam == "exp_decay":
-            win_slice = bs_seq[-w1:]
-            sb = sum((decay ** (len(win_slice) - 1 - i)) for i, x in enumerate(win_slice) if x == "B")
-            ss = sum((decay ** (len(win_slice) - 1 - i)) for i, x in enumerate(win_slice) if x == "S")
-            if abs(sb - ss) < 0.05:
-                return fallback
-            return "B" if sb > ss else "S"
-        if fam == "ngram_match":
-            scope = bs_seq[-max(k_len + 2, w2):]
-            m_len = len(scope)
-            if m_len > k_len:
-                pat = scope[-k_len:]
-                cb = cs = 0
-                for i in range(m_len - k_len):
-                    if scope[i : i + k_len] == pat:
-                        if scope[i + k_len] == "B":
-                            cb += 1
-                        else:
-                            cs += 1
-                if cb != cs:
-                    return "B" if cb > cs else "S"
-            return fallback
-        if fam == "digit_sum":
-            d_slice = seq[-w1:] if seq else [0]
-            return "B" if ((sum(d_slice) + agent_id + k_len) % mod_div) < (mod_div / 2.0) else "S"
-        if fam == "digit_avg":
-            d_slice = seq[-w1:] if seq else [4]
-            w_sum = sum((decay ** (len(d_slice) - 1 - i)) * d for i, d in enumerate(d_slice))
-            w_tot = sum((decay ** (len(d_slice) - 1 - i)) for i in range(len(d_slice)))
-            avg = w_sum / max(0.001, w_tot)
-            return "S" if avg >= 4.5 else "B"
-        if fam == "odd_even_mix":
-            d_slice = seq[-w2:] if seq else [0]
-            odd_cnt = sum(1 for d in d_slice if d % 2 == 1)
-            even_cnt = len(d_slice) - odd_cnt
-            if odd_cnt == even_cnt:
-                return fallback
-            return "B" if odd_cnt > even_cnt else "S"
-        if fam == "zscore_band":
-            win_slice = [1.0 if x == "B" else -1.0 for x in bs_seq[-w2:]]
-            mean = sum(win_slice) / max(1, len(win_slice))
-            var = sum((x - mean) ** 2 for x in win_slice) / max(1, len(win_slice))
-            std = math.sqrt(var) if var > 0 else 1.0
-            z = mean / std
-            z_cut = max(0.35, (thr - 0.5) * 4.0)
-            if z >= z_cut:
-                return "S"
-            if z <= -z_cut:
-                return "B"
-            return fallback
-        if fam == "entropy_switch":
-            win_slice = bs_seq[-w1:]
-            p = win_slice.count("B") / max(1, len(win_slice))
-            ent = -(p * math.log2(p) + (1 - p) * math.log2(1 - p)) if 0 < p < 1 else 0.0
-            return last_bs if ent < thr else opp_bs
-        acc = 0.0
-        for i, d in enumerate(seq[-w1:]):
-            acc = math.tanh(decay * acc + ((d - 4.5) / 4.5) * (0.75 + 0.05 * ((i + k_len) % 6)))
-        if abs(acc) < 0.02:
-            return fallback
-        return "B" if acc >= 0 else "S"
+            if fam == "streak_follow":
+                raw_pred = last_bs if _streak_len() >= k_len else fallback
+            elif fam == "streak_break":
+                raw_pred = opp_bs if _streak_len() >= k_len else fallback
+            elif fam == "maj_trend":
+                win_slice = bs_seq[-w2:]
+                br = win_slice.count("B") / max(1, len(win_slice))
+                if br >= thr:
+                    raw_pred = "B"
+                elif br <= (1.0 - thr):
+                    raw_pred = "S"
+                else:
+                    raw_pred = fallback
+            elif fam == "maj_rev":
+                win_slice = bs_seq[-w2:]
+                br = win_slice.count("B") / max(1, len(win_slice))
+                if br >= thr:
+                    raw_pred = "S"
+                elif br <= (1.0 - thr):
+                    raw_pred = "B"
+                else:
+                    raw_pred = fallback
+            elif fam == "exp_decay":
+                win_slice = bs_seq[-w1:]
+                sb = sum((decay ** (len(win_slice) - 1 - i)) for i, x in enumerate(win_slice) if x == "B")
+                ss = sum((decay ** (len(win_slice) - 1 - i)) for i, x in enumerate(win_slice) if x == "S")
+                if abs(sb - ss) < 0.05:
+                    raw_pred = fallback
+                else:
+                    raw_pred = "B" if sb > ss else "S"
+            elif fam == "ngram_match":
+                scope = bs_seq[-max(k_len + 2, w2):]
+                m_len = len(scope)
+                raw_pred = fallback
+                if m_len > k_len:
+                    pat = scope[-k_len:]
+                    cb = cs = 0
+                    for i in range(m_len - k_len):
+                        if scope[i : i + k_len] == pat:
+                            if scope[i + k_len] == "B":
+                                cb += 1
+                            else:
+                                cs += 1
+                    if cb != cs:
+                        raw_pred = "B" if cb > cs else "S"
+            elif fam == "digit_sum":
+                d_slice = seq[-w1:] if seq else [0]
+                raw_pred = "B" if ((sum(d_slice) + agent_id + k_len) % mod_div) < (mod_div / 2.0) else "S"
+            elif fam == "digit_avg":
+                d_slice = seq[-w1:] if seq else [4]
+                w_sum = sum((decay ** (len(d_slice) - 1 - i)) * d for i, d in enumerate(d_slice))
+                w_tot = sum((decay ** (len(d_slice) - 1 - i)) for i in range(len(d_slice)))
+                avg = w_sum / max(0.001, w_tot)
+                raw_pred = "S" if avg >= 4.5 else "B"
+            elif fam == "odd_even_mix":
+                d_slice = seq[-w2:] if seq else [0]
+                odd_cnt = sum(1 for d in d_slice if d % 2 == 1)
+                even_cnt = len(d_slice) - odd_cnt
+                if odd_cnt == even_cnt:
+                    raw_pred = fallback
+                else:
+                    raw_pred = "B" if odd_cnt > even_cnt else "S"
+            elif fam == "zscore_band":
+                win_slice = [1.0 if x == "B" else -1.0 for x in bs_seq[-w2:]]
+                mean = sum(win_slice) / max(1, len(win_slice))
+                var = sum((x - mean) ** 2 for x in win_slice) / max(1, len(win_slice))
+                std = math.sqrt(var) if var > 0 else 1.0
+                z = mean / std
+                z_cut = max(0.35, (thr - 0.5) * 4.0)
+                if z >= z_cut:
+                    raw_pred = "S"
+                elif z <= -z_cut:
+                    raw_pred = "B"
+                else:
+                    raw_pred = fallback
+            elif fam == "entropy_switch":
+                win_slice = bs_seq[-w1:]
+                p = win_slice.count("B") / max(1, len(win_slice))
+                ent = -(p * math.log2(p) + (1 - p) * math.log2(1 - p)) if 0 < p < 1 else 0.0
+                raw_pred = last_bs if ent < thr else opp_bs
+            else:
+                acc = 0.0
+                for i, d in enumerate(seq[-w1:]):
+                    acc = math.tanh(decay * acc + ((d - 4.5) / 4.5) * (0.75 + 0.05 * ((i + k_len) % 6)))
+                if abs(acc) < 0.02:
+                    raw_pred = fallback
+                else:
+                    raw_pred = "B" if acc >= 0 else "S"
+
+        # Agent တစ်ကောင်ချင်းစီအလိုက် ပွဲအများစုမှာ သီးခြားကွဲပြားစေရန် deterministic score ဖြင့် ခွဲထုတ်သည်
+        lag = 1 + (agent_id % min(5, max(1, n)))
+        lag_bs = bs_seq[-lag]
+        lag_digit = seq[-lag] if seq else 0
+        prev_digit = seq[-2] if len(seq) >= 2 else lag_digit
+
+        score = 0.0
+        if raw_pred == "B":
+            score += 1.0
+        else:
+            score -= 1.0
+
+        sub_w = bs_seq[-(3 + (agent_id % 12)) :]
+        b_ratio = sub_w.count("B") / max(1, len(sub_w))
+        score += (b_ratio - 0.5) * (1.2 + ((agent_id % 7) * 0.15))
+
+        digit_mix = ((lag_digit * (3 + (agent_id % 11))) + (prev_digit * (5 + (agent_id % 13))) + agent_id + n) % 17
+        if digit_mix >= 8:
+            score += 0.65
+        else:
+            score -= 0.65
+
+        if lag_bs == "B":
+            score += 0.35 if (agent_id % 2 == 0) else -0.35
+        else:
+            score -= 0.35 if (agent_id % 2 == 0) else -0.35
+
+        if abs(score) < 0.05:
+            return "B" if ((agent_id * 17 + n * 31 + lag_digit) % 2 == 0) else "S"
+        return "B" if score > 0 else "S"
 
     def compute_all_agent_predictions(self, items: List[Dict[str, Any]]) -> Dict[int, str]:
         seq, bs_seq = self._extract_ordered_seq(items)
@@ -1550,13 +1594,6 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
 
 
 def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
-    """
-    Agent ၁,၀၀၀ တစ်ကောင်ချင်းစီ၏ silent bet ရလဒ်ကို တွက်ချက်သည်:
-    - L1 မှာ ရှုံးရင် L2 တက်ပြီး Range (ဥပမာ 2-4) ထဲ ဝင်လာသည်။
-    - Range အတွင်း နိုင်ရင် level = 1 ပြန်ချပြီး range_wins += 1; range_wins >= 5 ဆို Block 1 (B1, L1) ပြန်ဆင်းသည်။
-    - Range အတွင်း ရှုံးပြီး level_max (ဥပမာ 4 -> 5) ကျော်သွားရင် block တစ်ခုရှုံးပြီး waiting_for_5_wins = True ဖြင့် နောက် block တက်ရန် 5 win စောင့်သည်။
-    - waiting_for_5_wins ဖြစ်နေချိန် (range ဘယ်လောက်မှာ နိုင်နေပါစေ) 5 win ပြည့်တာနဲ့ နောက် block တက်ပြီး level = 1 ပြန်စသည်။
-    """
     max_b_idx = max(0, len(state.block_steps) - 1)
     for ag in state.agents:
         if not ag.pending_issue or not _issue_matches(ag.pending_issue, latest_issue):
@@ -1591,7 +1628,6 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
                 continue
             next_l = p_lvl + 1
             if p_in_range and next_l > state.level_max:
-                # Range (ဥပမာ 2-4) မှာ L4 ရှုံးပြီး L5 ရောက်သွားပြီ -> block ရှုံးပြီး 5 win စောင့်ကာ နောက် block တက်မည်
                 ag.level = 1
                 ag.range_wins = 0
                 if ag.block_index >= max_b_idx:
@@ -1601,7 +1637,6 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
                     ag.wait_5_wins = 0
                     ag.pending_block_target = min(max_b_idx, ag.block_index + 1)
             else:
-                # L1 -> L2 -> L3 -> L4 တက်သည်
                 ag.level = next_l
 
 
@@ -1707,7 +1742,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     next_issue = str(int(latest_issue) + 1) if latest_issue.isdigit() else latest_issue
     short_next = next_issue[-3:]
 
-    # Agent 1000 အားလုံးက silent bet ဖြင့် round တိုင်း update လုပ်သည်
     agent_preds = state.compute_all_agent_predictions(items)
     for ag in state.agents:
         p_side = agent_preds.get(ag.agent_id, "B")
@@ -1717,7 +1751,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         ag.pending_level = ag.level
         ag.pending_in_range = in_rng
 
-    # သတ်မှတ်ထားသော entry_block (ဥပမာ B6 => block_index = 5) ရောက်လာသော agent ကို ဖမ်းယူ/random ရွေးသည်
     target_b_idx = max(0, state.entry_block - 1)
     chosen_agent, entry_pool, lock_status = state.resolve_entry_locked_agent(target_block_idx=target_b_idx)
 
@@ -1761,11 +1794,9 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if not state.auto_bet_on:
         return
 
-    # Entry block ရောက်လာသော agent မရှိသေးပါက silent စောင့်သည်
     if chosen_agent is None:
         return
 
-    # ဖမ်းထားသော agent က 5 win စောင့်နေချိန် (level 1) မှာ bet မထိုးဘဲ 5 win စောင့်သည်
     if chosen_agent.waiting_for_5_wins:
         await _send_bet_log(
             app,
