@@ -1250,7 +1250,6 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[
                 if p_in_range:
                     ag.wins_in_block += 1
                     if ag.block_index >= 2 and ag.wins_in_block >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-                        # vB3 (or higher) reached 5 wins -> drop back to vB1
                         ag.reset_to_vb1()
                     elif ag.wins_in_block >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
                         ag.wins_in_block = 0
@@ -1259,7 +1258,6 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[
             if not ag.waiting_for_5_wins:
                 next_l = p_lvl + 1
                 if next_l > state.level_max:
-                    # Full block (up to level_max) lost -> reset 5-win count & wait 5 wins for next vBlock
                     ag.wins_in_block = 0
                     ag.level = 1
                     ag.waiting_for_5_wins = True
@@ -1307,8 +1305,6 @@ async def _sync_sniper_with_virtual_agents(
             )
         return
 
-    # Sniper is already active on an agent; follow its virtual block progression:
-    # vB4 -> R:B1, vB5 -> R:B2, vB6 -> R:B3, vB7 -> R:B4
     ag = state.get_agent(state.sniper_agent_id)
     if ag is None:
         state.reset_sniper_cycle()
@@ -1324,8 +1320,6 @@ async def _sync_sniper_with_virtual_agents(
 
     mapped_r_idx = min(state.max_real_block_index(), ag.block_index - SNIPER_TRIGGER_VBLOCK_INDEX)
     if mapped_r_idx > state.block_index:
-        # Agent advanced to a higher virtual block (e.g., vB5 -> R:B2):
-        # Reset REAL 5-win count to 0 and start new REAL block at L1
         state.block_index = mapped_r_idx
         state.current_level = 1
         state.rev_level = 1
@@ -1455,7 +1449,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     next_issue = str(int(latest_issue) + 1) if latest_issue.isdigit() else latest_issue
     short_next = next_issue[-3:]
 
-    # Record virtual predictions for all 30 agents on `next_issue`
     agent_preds = state.compute_all_agent_predictions(items)
     for ag in state.agents:
         p_side = agent_preds.get(ag.agent_id, "B")
@@ -2210,7 +2203,7 @@ async def cmd_autobet_off(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(f"{E_STOP} Auto-Bet STOPPED.", reply_markup=_reply_keyboard())
 
 
-async on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
     if update.effective_chat:
