@@ -41,6 +41,7 @@ E_CASH = "\U0001f4b5"
 E_BRICK = "\U0001f9f1"
 E_BRIEFCASE = "\U0001f4bc"
 E_STOP = "\u23f9"
+E_ALERT = "\U0001f6a8"
 
 WINGO_TYPE_ID = 30
 TRX_TYPE_ID = 13
@@ -97,14 +98,21 @@ TRX_SIGNAL_RE = re.compile(
 )
 TRX_WIN_RE = re.compile(r"\bwin\b", re.IGNORECASE)
 
-# 4 Blocks x 3 Steps (1 + 2 + 4 + 8 = 15 blocks divisor; 1 + 2 + 4 = 7 steps divisor => 15 * 7 = 105)
-DEFAULT_BLOCK_STEPS: List[List[int]] = [
+DEFAULT_BLOCK_STEPS_4: List[List[int]] = [
     [100, 200, 400],
     [200, 400, 800],
     [400, 800, 1600],
     [800, 1600, 3200],
 ]
-MAX_BLOCK_INDEX: int = len(DEFAULT_BLOCK_STEPS) - 1  # 3 -> B4
+DEFAULT_BLOCK_STEPS_3: List[List[int]] = [
+    [100, 200, 400],
+    [200, 400, 800],
+    [400, 800, 1600],
+]
+
+# Virtual Agent 30 has 7 blocks (vB1 .. vB7); vB4 maps to REAL B1, vB5 -> REAL B2, vB6 -> REAL B3, vB7 -> REAL B4
+VIRTUAL_AGENT_MAX_BLOCKS = 7
+SNIPER_TRIGGER_VBLOCK_INDEX = 3  # 0-based index 3 == vB4
 
 RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
     "1-3": (1, 3),
@@ -115,6 +123,39 @@ RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
 }
 REQUIRED_WINS_TO_ADVANCE_OR_RESET = 5
 BLOCKS_TO_FLIP_DIRECTION = 2
+
+STRATEGY_NAMES: List[str] = [
+    "A01 Follow Last-1",
+    "A02 Follow 2-Streak",
+    "A03 Follow 3-Streak",
+    "A04 Maj Last-5",
+    "A05 Maj Last-10",
+    "A06 Weighted Trend-8",
+    "A07 Anti Last-1",
+    "A08 Break 2-Streak",
+    "A09 Break 3-Streak",
+    "A10 Break 4-Streak",
+    "A11 MeanRev 10 (70%)",
+    "A12 MeanRev 20 (65%)",
+    "A13 ZigZag Chop",
+    "A14 Pair BB/SS",
+    "A15 2-Gram Match",
+    "A16 3-Gram Match",
+    "A17 4-Gram Match",
+    "A18 Mirror Sym-6",
+    "A19 LastDigit Markov",
+    "A20 Sum3 Parity",
+    "A21 DigitAvg5 MeanRev",
+    "A22 Prime vs Comp",
+    "A23 Extreme Digit Rebound",
+    "A24 Odd-Big Cross",
+    "A25 CTW Tree",
+    "A26 5D-ESN Reservoir",
+    "A27 Beta-Bayes Post",
+    "A28 Entropy Regime",
+    "A29 Z-Score Dev",
+    "A30 Top5 Meta-Vote",
+]
 
 
 def _parse_int_id(val: Optional[str]) -> Optional[int]:
@@ -192,26 +233,59 @@ def _is_trx_waiting_message(text: str) -> bool:
     return "waiting for best signals" in text.lower()
 
 
-def _compute_block_steps_from_balance(balance: float) -> List[List[int]]:
-    """
-    Double Martingale across 4 blocks (weights 1, 2, 4, 8 -> sum 15)
-    and 3 steps per block (mults 1, 2, 4 -> sum 7).
-    Total divisor = 15 * 7 = 105. Base unit X = k * 100 where k = max(1, int(balance // 10500)).
-    """
-    if balance < 10500:
-        return [row[:] for row in DEFAULT_BLOCK_STEPS]
-
-    k = max(1, int(balance // 10500))
-    base_x = k * 100
-    block_weights = [1, 2, 4, 8]
+def _compute_block_steps_from_balance(balance: float, num_blocks: int = 4) -> List[List[int]]:
+    n_blk = 3 if num_blocks == 3 else 4
+    default_rows = DEFAULT_BLOCK_STEPS_3 if n_blk == 3 else DEFAULT_BLOCK_STEPS_4
+    block_weights = [1, 2, 4] if n_blk == 3 else [1, 2, 4, 8]
     step_mults = [1, 2, 4]
+    total_div = sum(block_weights) * sum(step_mults)  # 49 for 3 blocks, 105 for 4 blocks
+    min_bal = total_div * 100
 
+    if balance < min_bal:
+        return [row[:] for row in default_rows]
+
+    k = max(1, int(balance // min_bal))
+    base_x = k * 100
     result: List[List[int]] = []
     for bw in block_weights:
         block_x = base_x * bw
         row = [int(block_x * m) for m in step_mults]
         result.append(row)
     return result
+
+
+class VirtualAgentState:
+    def __init__(self, agent_id: int, name: str) -> None:
+        self.agent_id: int = agent_id
+        self.code: str = f"A{agent_id:02d}"
+        self.name: str = name
+        self.block_index: int = 0  # 0..6 => vB1..vB7
+        self.level: int = 1
+        self.wins_in_block: int = 0
+        self.waiting_for_5_wins: bool = False
+        self.win_streak_wait: int = 0
+        self.pending_block_target: int = 0
+        self.total_wins: int = 0
+        self.total_losses: int = 0
+        self.last_side: str = "B"
+        self.pending_issue: str = ""
+        self.pending_side: str = "B"
+        self.pending_level: int = 1
+        self.pending_in_range: bool = False
+
+    def reset_to_vb1(self) -> None:
+        self.block_index = 0
+        self.level = 1
+        self.wins_in_block = 0
+        self.waiting_for_5_wins = False
+        self.win_streak_wait = 0
+        self.pending_block_target = 0
+
+    def win_rate_pct(self) -> int:
+        tot = self.total_wins + self.total_losses
+        if tot <= 0:
+            return 50
+        return int(round((self.total_wins / tot) * 100))
 
 
 class BotState:
@@ -225,10 +299,13 @@ class BotState:
         self.auto_bet_on: bool = AUTO_START_BET
         self.mode: str = DEFAULT_MODE
         self.bet_direction: str = "FOLLOW"
-        self.auto_flip_2blocks: bool = True  # Toggle: auto-flip direction after 2 lost blocks + 5 wins
-        self.b0_gate_on: bool = True  # Toggle: enforce B0 wait-for-5-wins gate in REAL mode
+        self.auto_flip_2blocks: bool = True
+        self.b0_gate_on: bool = False
         self.mode_menu_open: bool = False
         self.range_menu_open: bool = False
+
+        # REAL block count toggle: 3 or 4 blocks
+        self.real_block_count: int = 4
 
         self.virtual_balance: float = 10_000_000.0
         self.real_balance: float = 0.0
@@ -236,15 +313,11 @@ class BotState:
         self.cached_real_balance_at: float = 0.0
         self.last_rebalance_balance: float = 10_000_000.0
 
-        # Split 50/50 state: controlled by user ON/OFF toggle
         self.reserved_balance: float = 0.0
         self.split_active: bool = False
-
-        # Block 0 gate for REAL mode: starts False (B0); becomes True after 5 wins following loss up to level_max
-        self.block_armed_by_loss: bool = False
+        self.block_armed_by_loss: bool = True
 
         self.net_pnl: float = 0.0
-        # Target balance amount: auto-stop when active_balance() >= target_balance
         self.target_balance: Optional[float] = None
         self.awaiting_target_amount: bool = False
 
@@ -254,7 +327,7 @@ class BotState:
         self.current_level: int = 1
         self.rev_level: int = 1
         self.block_index: int = 0
-        self.block_steps: List[List[int]] = [row[:] for row in DEFAULT_BLOCK_STEPS]
+        self.block_steps: List[List[int]] = [row[:] for row in DEFAULT_BLOCK_STEPS_4]
 
         self.waiting_for_5_wins: bool = False
         self.signal_win_streak: int = 0
@@ -262,15 +335,24 @@ class BotState:
         self.resume_b1_after_5_wins: bool = False
         self.consecutive_lost_blocks: int = 0
         self.flip_direction_on_next_block: bool = False
-
         self.block_wins_count: int = 0
+
+        # Sniper / 30-Agent state for WINGO REAL mode
+        self.agents: List[VirtualAgentState] = [
+            VirtualAgentState(i + 1, STRATEGY_NAMES[i]) for i in range(30)
+        ]
+        self.sniper_active: bool = False
+        self.sniper_agent_id: Optional[int] = None
+        self.sniper_last_vb_idx: int = -1
+        self.sniper_last_signal_side: str = "B"
+        self.sniper_last_signal_issue: str = ""
 
         self.last_seen_issue: str = ""
         self.last_sent_signal_issue: str = ""
         self.pending_bet: Optional[Dict[str, Any]] = None
         self.pending_signal: Optional[Dict[str, Any]] = None
 
-        # TRX external signal state (direct bet via place_bet, no history API)
+        # TRX external signal state
         self.trx_win_queue: asyncio.Queue[float] = asyncio.Queue()
         self.trx_loss_queue: asyncio.Queue[float] = asyncio.Queue()
         self.trx_signal_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
@@ -296,6 +378,32 @@ class BotState:
 
         self.rate_limit_until: float = 0.0
         self.last_poll_at: float = 0.0
+
+    def max_real_block_index(self) -> int:
+        return (3 if self.real_block_count == 3 else 4) - 1
+
+    def reset_sniper_cycle(self) -> None:
+        self.sniper_active = False
+        self.sniper_agent_id = None
+        self.sniper_last_vb_idx = -1
+        self.sniper_last_signal_side = "B"
+        self.sniper_last_signal_issue = ""
+        self.block_index = 0
+        self.current_level = 1
+        self.rev_level = 1
+        self.block_wins_count = 0
+        self.waiting_for_5_wins = False
+        self.signal_win_streak = 0
+        self.consecutive_lost_blocks = 0
+        self.flip_direction_on_next_block = False
+
+    def get_agent(self, agent_id: Optional[int]) -> Optional[VirtualAgentState]:
+        if agent_id is None:
+            return None
+        for ag in self.agents:
+            if ag.agent_id == agent_id:
+                return ag
+        return None
 
     def active_trx_source_info(self) -> Dict[str, Any]:
         return TRX_SIGNAL_SOURCES.get(self.trx_signal_source, TRX_SIGNAL_SOURCES["mistake"])
@@ -359,9 +467,10 @@ class BotState:
             extra_mult = 2 ** (rel_idx - (len(steps) - 1))
         return int(steps[base_idx] * extra_mult)
 
-    def predict_side(self, items: List[Dict[str, Any]]) -> Tuple[str, int, int, int, int]:
+    @staticmethod
+    def _extract_ordered_seq(items: List[Dict[str, Any]]) -> Tuple[List[int], List[str]]:
         if not isinstance(items, list) or not items:
-            return "B", 55, 55, 55, 65
+            return [], []
 
         def _issue_key(row: Dict[str, Any]) -> Tuple[int, int]:
             if not isinstance(row, dict):
@@ -390,222 +499,239 @@ class BotState:
             raw_num = row.get("number")
             bs = str(row.get("bs", "")).strip().upper()
             d_val: Optional[int] = None
-
             if raw_num is not None and str(raw_num).strip() != "":
                 try:
                     d_val = abs(int(float(str(raw_num).strip()))) % 10
                 except (ValueError, TypeError):
                     d_val = None
-
             if d_val is None and bs in ("B", "S", "BIG", "SMALL"):
                 d_val = 7 if bs in ("B", "BIG") else 2
-
             if d_val is not None:
                 digits.append(d_val)
 
         seq = list(reversed(digits[:80]))
-        n = len(seq)
-        if n < 10:
-            return "B", 55, 55, 55, 65
-
         bs_seq = ["B" if d >= 5 else "S" for d in seq]
-        last_d = seq[-1]
+        return seq, bs_seq
+
+    def _predict_single_agent(self, agent_id: int, seq: List[int], bs_seq: List[str], meta_side: str) -> str:
+        n = len(bs_seq)
+        if n == 0:
+            return "B"
         last_bs = bs_seq[-1]
         opp_bs = "S" if last_bs == "B" else "B"
 
-        streak_len = 1
-        for i in range(n - 1, 0, -1):
-            if bs_seq[i] == bs_seq[i - 1]:
-                streak_len += 1
-            else:
-                break
-
-        chop_win = bs_seq[-16:]
-        flips = sum(1 for i in range(1, len(chop_win)) if chop_win[i] != chop_win[i - 1])
-        flip_rate = flips / max(1, len(chop_win) - 1)
-
-        a_b = 0.0
-        a_s = 0.0
-        start_a = max(2, n - 22)
-        flip_w = 0.0
-        rep_w = 0.0
-        for i in range(start_a, n):
-            w_step = 1.30 * (0.91 ** ((n - 1) - i))
-            flip_p = "S" if bs_seq[i - 1] == "B" else "B"
-            if bs_seq[i] == flip_p:
-                flip_w += w_step
-            if bs_seq[i] == bs_seq[i - 1]:
-                rep_w += w_step
-
-        regime_boost = 1.12 if flip_rate >= 0.62 else (1.08 if streak_len >= 3 else 1.0)
-        if flip_w > rep_w + 0.9:
-            add_a = min(1.50, (0.55 + (flip_w - rep_w) * 0.16) * regime_boost)
-            if opp_bs == "B":
-                a_b += add_a
-            else:
-                a_s += add_a
-        elif rep_w > flip_w + 0.9:
-            add_a = min(1.35, (0.50 + (rep_w - flip_w) * 0.16) * (1.08 if flip_rate <= 0.38 else 0.92))
-            if last_bs == "B":
-                a_b += add_a
-            else:
-                a_s += add_a
-
-        if streak_len >= 3:
-            rev_a = min(1.00, 0.35 + (streak_len - 3) * 0.20)
-            if opp_bs == "B":
-                a_b += rev_a
-            else:
-                a_s += rev_a
-
-        b_b = 0.0
-        b_s = 0.0
-        w1_b = 0.0
-        w1_s = 0.0
-        cnt1 = 0
-        for i in range(n - 1):
-            if seq[i] == last_d:
-                cnt1 += 1
-                w_rec = 1.35 * (0.93 ** ((n - 2) - i))
-                if seq[i + 1] >= 5:
-                    w1_b += w_rec
+        def _streak_len() -> int:
+            c = 1
+            for i in range(n - 1, 0, -1):
+                if bs_seq[i] == bs_seq[i - 1]:
+                    c += 1
                 else:
-                    w1_s += w_rec
+                    break
+            return c
 
-        if cnt1 >= 4 and (w1_b + w1_s) > 0:
-            p1 = w1_b / (w1_b + w1_s)
-            if p1 >= 0.62:
-                b_b += min(1.25, (p1 - 0.5) * 2.8)
-            elif p1 <= 0.38:
-                b_s += min(1.25, (0.5 - p1) * 2.8)
+        if agent_id == 1:  # Follow Last-1
+            return last_bs
+        if agent_id == 2:  # Follow 2-Streak
+            return last_bs if _streak_len() >= 2 else opp_bs
+        if agent_id == 3:  # Follow 3-Streak
+            return last_bs if _streak_len() >= 3 else opp_bs
+        if agent_id == 4:  # Maj Last-5
+            w = bs_seq[-5:]
+            return "B" if w.count("B") >= w.count("S") else "S"
+        if agent_id == 5:  # Maj Last-10
+            w = bs_seq[-10:]
+            return "B" if w.count("B") >= w.count("S") else "S"
+        if agent_id == 6:  # Weighted Trend-8
+            w = bs_seq[-8:]
+            sb = sum((0.85 ** (len(w) - 1 - i)) for i, x in enumerate(w) if x == "B")
+            ss = sum((0.85 ** (len(w) - 1 - i)) for i, x in enumerate(w) if x == "S")
+            return "B" if sb >= ss else "S"
+        if agent_id == 7:  # Anti Last-1
+            return opp_bs
+        if agent_id == 8:  # Break 2-Streak
+            return opp_bs if _streak_len() >= 2 else last_bs
+        if agent_id == 9:  # Break 3-Streak
+            return opp_bs if _streak_len() >= 3 else last_bs
+        if agent_id == 10:  # Break 4-Streak
+            return opp_bs if _streak_len() >= 4 else last_bs
+        if agent_id == 11:  # MeanRev 10 (70%)
+            w = bs_seq[-10:]
+            br = w.count("B") / max(1, len(w))
+            if br >= 0.70:
+                return "S"
+            if br <= 0.30:
+                return "B"
+            return opp_bs
+        if agent_id == 12:  # MeanRev 20 (65%)
+            w = bs_seq[-20:]
+            br = w.count("B") / max(1, len(w))
+            if br >= 0.65:
+                return "S"
+            if br <= 0.35:
+                return "B"
+            return last_bs
+        if agent_id == 13:  # ZigZag Chop
+            if n >= 2 and bs_seq[-1] != bs_seq[-2]:
+                return opp_bs
+            return opp_bs
+        if agent_id == 14:  # Pair BB/SS
+            if n >= 3 and bs_seq[-2] == bs_seq[-3] and bs_seq[-1] != bs_seq[-2]:
+                return last_bs
+            return opp_bs
+        if agent_id == 15:  # 2-Gram Match
+            if n >= 3:
+                pat = bs_seq[-2:]
+                cb = cs = 0
+                for i in range(n - 2):
+                    if bs_seq[i : i + 2] == pat:
+                        if bs_seq[i + 2] == "B":
+                            cb += 1
+                        else:
+                            cs += 1
+                if cb != cs:
+                    return "B" if cb > cs else "S"
+            return opp_bs
+        if agent_id == 16:  # 3-Gram Match
+            if n >= 4:
+                pat = bs_seq[-3:]
+                cb = cs = 0
+                for i in range(n - 3):
+                    if bs_seq[i : i + 3] == pat:
+                        if bs_seq[i + 3] == "B":
+                            cb += 1
+                        else:
+                            cs += 1
+                if cb != cs:
+                    return "B" if cb > cs else "S"
+            return last_bs
+        if agent_id == 17:  # 4-Gram Match
+            if n >= 5:
+                pat = bs_seq[-4:]
+                cb = cs = 0
+                for i in range(n - 4):
+                    if bs_seq[i : i + 4] == pat:
+                        if bs_seq[i + 4] == "B":
+                            cb += 1
+                        else:
+                            cs += 1
+                if cb != cs:
+                    return "B" if cb > cs else "S"
+            return opp_bs
+        if agent_id == 18:  # Mirror Sym-6
+            if n >= 6:
+                half = bs_seq[-3:]
+                mirrored = ["S" if x == "B" else "B" for x in reversed(half)]
+                return mirrored[0]
+            return opp_bs
+        if agent_id == 19:  # LastDigit Markov
+            if len(seq) >= 2:
+                ld = seq[-1]
+                cb = cs = 0
+                for i in range(len(seq) - 1):
+                    if seq[i] == ld:
+                        if seq[i + 1] >= 5:
+                            cb += 1
+                        else:
+                            cs += 1
+                if cb != cs:
+                    return "B" if cb > cs else "S"
+            return last_bs
+        if agent_id == 20:  # Sum3 Parity
+            s3 = sum(seq[-3:])
+            return "B" if (s3 % 2 == 0) else "S"
+        if agent_id == 21:  # DigitAvg5 MeanRev
+            w = seq[-5:]
+            avg = sum(w) / max(1, len(w))
+            return "S" if avg >= 4.5 else "B"
+        if agent_id == 22:  # Prime vs Comp
+            primes = {2, 3, 5, 7}
+            w = seq[-8:]
+            p_cnt = sum(1 for d in w if d in primes)
+            return "B" if p_cnt >= (len(w) - p_cnt) else "S"
+        if agent_id == 23:  # Extreme Digit Rebound
+            ld = seq[-1] if seq else 5
+            if ld in (0, 1):
+                return "B"
+            if ld in (8, 9):
+                return "S"
+            return opp_bs
+        if agent_id == 24:  # Odd-Big Cross
+            w = seq[-6:]
+            odd_big = sum(1 for d in w if d >= 5 and d % 2 == 1)
+            even_small = sum(1 for d in w if d < 5 and d % 2 == 0)
+            return "S" if odd_big >= even_small else "B"
+        if agent_id == 25:  # CTW Tree
+            w = bs_seq[-12:]
+            sb = sum((0.9 ** (len(w) - 1 - i)) for i, x in enumerate(w) if x == "B")
+            ss = sum((0.9 ** (len(w) - 1 - i)) for i, x in enumerate(w) if x == "S")
+            return "S" if sb > ss + 0.6 else ("B" if ss > sb + 0.6 else opp_bs)
+        if agent_id == 26:  # 5D-ESN Reservoir
+            acc = 0.0
+            for i, d in enumerate(seq[-15:]):
+                acc = math.tanh(0.65 * acc + ((d - 4.5) / 4.5) * (0.8 + 0.1 * (i % 5)))
+            return "B" if acc >= 0 else "S"
+        if agent_id == 27:  # Beta-Bayes Post
+            w = bs_seq[-20:]
+            b_cnt = w.count("B") + 2
+            s_cnt = w.count("S") + 2
+            p_b = b_cnt / (b_cnt + s_cnt)
+            return "S" if p_b >= 0.56 else ("B" if p_b <= 0.44 else last_bs)
+        if agent_id == 28:  # Entropy Regime
+            w = bs_seq[-10:]
+            p = w.count("B") / max(1, len(w))
+            ent = 0.0
+            if 0 < p < 1:
+                ent = -(p * math.log2(p) + (1 - p) * math.log2(1 - p))
+            return last_bs if ent < 0.72 else opp_bs
+        if agent_id == 29:  # Z-Score Dev
+            w = [1.0 if x == "B" else -1.0 for x in bs_seq[-20:]]
+            mean = sum(w) / max(1, len(w))
+            var = sum((x - mean) ** 2 for x in w) / max(1, len(w))
+            std = math.sqrt(var) if var > 0 else 1.0
+            z = mean / std
+            if z >= 0.85:
+                return "S"
+            if z <= -0.85:
+                return "B"
+            return opp_bs
+        # agent_id == 30: Top5 Meta-Vote
+        return meta_side
 
-        cnt2 = 0
-        if n >= 3:
-            prev_d = seq[-2]
-            w2_b = 0.0
-            w2_s = 0.0
-            for i in range(n - 2):
-                if seq[i] == prev_d and seq[i + 1] == last_d:
-                    cnt2 += 1
-                    w_rec2 = 1.35 * (0.92 ** ((n - 3) - i))
-                    if seq[i + 2] >= 5:
-                        w2_b += w_rec2
-                    else:
-                        w2_s += w_rec2
-            if cnt2 >= 3 and (w2_b + w2_s) > 0:
-                p2 = w2_b / (w2_b + w2_s)
-                if p2 >= 0.64:
-                    b_b += 0.95
-                elif p2 <= 0.36:
-                    b_s += 0.95
+    def compute_all_agent_predictions(self, items: List[Dict[str, Any]]) -> Dict[int, str]:
+        seq, bs_seq = self._extract_ordered_seq(items)
+        preds: Dict[int, str] = {}
+        for aid in range(1, 30):
+            preds[aid] = self._predict_single_agent(aid, seq, bs_seq, "B")
 
-        c_b = 0.0
-        c_s = 0.0
-        w14 = seq[-14:]
-        b14_ratio = sum(1 for d in w14 if d >= 5) / max(1, len(w14))
-        if b14_ratio >= 0.64:
-            c_s += 0.90
-        elif b14_ratio <= 0.36:
-            c_b += 0.90
+        ranked = sorted(
+            self.agents[:29],
+            key=lambda a: (a.win_rate_pct(), a.total_wins - a.total_losses),
+            reverse=True,
+        )
+        top5 = ranked[:5]
+        vb_votes = sum(1 for a in top5 if preds.get(a.agent_id) == "B")
+        meta_side = "B" if vb_votes >= 3 else "S"
+        preds[30] = meta_side
+        return preds
 
-        w28 = seq[-28:]
-        b28_ratio = sum(1 for d in w28 if d >= 5) / max(1, len(w28))
-        if b28_ratio >= 0.62:
-            c_s += 0.35
-        elif b28_ratio <= 0.38:
-            c_b += 0.35
+    def predict_side(self, items: List[Dict[str, Any]]) -> Tuple[str, int, int, int, int]:
+        if not isinstance(items, list) or not items:
+            return "B", 55, 55, 55, 65
 
-        wf_start = max(6, n - 14)
-        hits = [0.0, 0.0, 0.0]
-        valid_cnts = [0.0, 0.0, 0.0]
-
-        for idx in range(wf_start, n):
-            act = bs_seq[idx]
-
-            sub = bs_seq[:idx]
-            if len(sub) >= 2:
-                ga = ("S" if sub[-1] == "B" else "B") if sub[-1] != sub[-2] else sub[-1]
-                valid_cnts[0] += 1.0
-                if ga == act:
-                    hits[0] += 1.0
-
-            d_cur = seq[idx - 1]
-            tb = sum(1 for k in range(idx - 1) if seq[k] == d_cur and seq[k + 1] >= 5)
-            ts = sum(1 for k in range(idx - 1) if seq[k] == d_cur and seq[k + 1] < 5)
-            if tb + ts >= 3:
-                gb = "B" if tb > ts else ("S" if ts > tb else ("B" if b28_ratio < 0.50 else "S"))
-                valid_cnts[1] += 1.0
-                if gb == act:
-                    hits[1] += 1.0
-
-            win_c = seq[max(0, idx - 14) : idx]
-            if win_c:
-                br_c = sum(1 for x in win_c if x >= 5) / len(win_c)
-                gc = "S" if br_c >= 0.60 else ("B" if br_c <= 0.40 else ("B" if br_c < 0.50 else "S"))
-                valid_cnts[2] += 1.0
-                if gc == act:
-                    hits[2] += 1.0
-
-        acc_a = (hits[0] / valid_cnts[0]) if valid_cnts[0] > 0 else 0.50
-        acc_b = (hits[1] / valid_cnts[1]) if valid_cnts[1] > 0 else 0.50
-        acc_c = (hits[2] / valid_cnts[2]) if valid_cnts[2] > 0 else 0.50
-
-        m_a = 0.80 + 0.50 * acc_a
-        m_b = 0.80 + 0.50 * acc_b
-        m_c = 0.80 + 0.50 * acc_c
-
-        a_b, a_s = a_b * m_a, a_s * m_a
-        b_b, b_s = b_b * m_b, b_s * m_b
-        c_b, c_s = c_b * m_c, c_s * m_c
-
-        groups = [(a_b, a_s), (b_b, b_s), (c_b, c_s)]
-        votes: List[str] = []
-        log_odds = 0.0
-        for gb, gs in groups:
-            if gb > gs + 0.12:
-                votes.append("B")
-            elif gs > gb + 0.12:
-                votes.append("S")
-            diff = max(-2.0, min(2.0, gb - gs))
-            p_g = max(0.18, min(0.82, 1.0 / (1.0 + math.exp(-1.10 * diff))))
-            log_odds += math.log(p_g / (1.0 - p_g))
-
-        pre_b = a_b + b_b + c_b
-        pre_s = a_s + b_s + c_s
-        if abs(log_odds) < 0.12:
-            cand_side = "B" if b28_ratio < 0.50 else "S"
+        preds = self.compute_all_agent_predictions(items)
+        active_ag = self.get_agent(self.sniper_agent_id)
+        if self.sniper_active and active_ag is not None:
+            side = preds.get(active_ag.agent_id, "B")
         else:
-            cand_side = "B" if log_odds > 0 else "S"
+            side = preds.get(30, "B")
 
-        agree_cnt = sum(1 for v in votes if v == cand_side)
-        agreement = agree_cnt / 3.0
-
-        if agree_cnt == 3:
-            mult = 1.65
-            opp_mult = 0.65
-        elif agree_cnt == 2:
-            mult = 1.30
-            opp_mult = 0.72
-        elif agree_cnt == 1:
-            mult = 0.90
-            opp_mult = 0.85
-        else:
-            mult = 0.70
-            opp_mult = 0.85
-
-        b_total = pre_b * (mult if cand_side == "B" else opp_mult)
-        s_total = pre_s * (mult if cand_side == "S" else opp_mult)
-        side = cand_side if abs(b_total - s_total) < 0.18 else ("B" if b_total > s_total else "S")
-
-        tot_score = max(0.1, b_total + s_total)
-        margin = abs(b_total - s_total) / tot_score
-        prob_side = 1.0 / (1.0 + math.exp(-abs(log_odds)))
-
-        wr = int(max(55, min(88, round(55 + margin * 15 + agreement * 12 + (prob_side - 0.5) * 12))))
-        p_b28 = int(round(b28_ratio * 100))
-        ctwf = int(max(55, min(90, p_b28 if side == "B" else 100 - p_b28)))
-        ctwd = int(max(55, min(90, round(55 + agreement * 20 + abs(b14_ratio - 0.5) * 20))))
-        esn = int(max(60, min(92, round(57 + margin * 16 + agreement * 13 + (prob_side - 0.5) * 12))))
+        b_cnt = sum(1 for v in preds.values() if v == "B")
+        s_cnt = 30 - b_cnt
+        maj = max(b_cnt, s_cnt)
+        wr = int(max(55, min(88, round(50 + (maj / 30.0) * 35))))
+        ctwf = int(max(55, min(90, round((b_cnt / 30.0) * 100 if side == "B" else (s_cnt / 30.0) * 100))))
+        ctwd = int(max(55, min(90, round(55 + abs(b_cnt - s_cnt)))))
+        esn = int(max(60, min(92, round(58 + (maj / 30.0) * 32))))
         return side, wr, ctwf, ctwd, esn
 
 
@@ -649,6 +775,7 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
     trx_btn = "TRX [Active]" if state.active_game == "TRX" else "TRX"
     wingo_btn = "WINGO [Active]" if state.active_game == "WINGO" else "WINGO"
     src_btn = f"SigSrc: {state.active_trx_source_info()['short']}"
+    blk_cnt_btn = f"Blocks: {state.real_block_count}"
     dir_btn = f"Sig: {state.bet_direction}"
     flip_btn = "Flip2B: ON" if state.auto_flip_2blocks else "Flip2B: OFF"
     b0_btn = "B0: ON" if state.b0_gate_on else "B0: OFF"
@@ -656,7 +783,7 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
     split_btn = "Split: ON" if state.split_active else "Split: OFF"
     return ReplyKeyboardMarkup(
         [
-            [trx_btn, wingo_btn, src_btn, "Info"],
+            [trx_btn, wingo_btn, src_btn, blk_cnt_btn, "Agents", "Info"],
             ["Start", "Stop", "Mode"],
             ["Range", dir_btn, flip_btn, b0_btn, tgt_btn],
             ["Login", "Balance", "Rebalance", split_btn, "Reset"],
@@ -738,18 +865,14 @@ async def _check_and_stop_if_target_reached(app: Application, game_tag: str = ""
 
 
 def _apply_rebalance_for_balance(bal: float) -> str:
-    state.block_steps = _compute_block_steps_from_balance(bal)
+    state.block_steps = _compute_block_steps_from_balance(bal, state.real_block_count)
     state.last_rebalance_balance = bal
-    b1, b2, b3, b4 = state.block_steps
-    res_line = f"Reserved (50%): {state.reserved_balance:,.2f}\n" if state.split_active and state.reserved_balance > 0 else ""
-    return (
-        f"Bal: {bal:,.2f} (10% Next: {bal * 1.10:,.2f})\n"
-        f"{res_line}"
-        f"B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}\n"
-        f"B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}\n"
-        f"B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}\n"
-        f"B4: {b4[0]:,} / {b4[1]:,} / {b4[2]:,}"
-    )
+    lines = [f"Bal: {bal:,.2f} (10% Next: {bal * 1.10:,.2f} | REAL Blocks: {state.real_block_count})"]
+    if state.split_active and state.reserved_balance > 0:
+        lines.append(f"Reserved (50%): {state.reserved_balance:,.2f}")
+    for idx, row in enumerate(state.block_steps):
+        lines.append(f"B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}")
+    return "\n".join(lines)
 
 
 async def _toggle_split_50_50(enable: Optional[bool] = None) -> Tuple[bool, str]:
@@ -848,6 +971,40 @@ async def _check_auto_rebalance_10pct(app: Application) -> None:
         )
 
 
+def _format_agents_summary() -> str:
+    sniper_ag = state.get_agent(state.sniper_agent_id)
+    if state.sniper_active and sniper_ag is not None:
+        sniper_txt = (
+            f"{E_TARGET} Active Sniper: {sniper_ag.code} ({sniper_ag.name}) | "
+            f"vB{sniper_ag.block_index + 1}/L{sniper_ag.level} -> R:B{state.block_index + 1}/L{state.active_bet_level()} "
+            f"(5W: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET})"
+        )
+    else:
+        sniper_txt = f"{E_WAIT} Waiting for any Agent (A01-A30) to reach vB4 (L1)..."
+
+    vb4_plus = [a for a in state.agents if a.block_index >= SNIPER_TRIGGER_VBLOCK_INDEX]
+    if vb4_plus:
+        vb4_line = ", ".join(f"{a.code}(vB{a.block_index + 1}/L{a.level})" for a in vb4_plus[:8])
+    else:
+        vb4_line = "None yet"
+
+    top_agents = sorted(
+        state.agents,
+        key=lambda a: (a.block_index, a.level, a.win_rate_pct()),
+        reverse=True,
+    )[:8]
+    rows = [
+        f"{a.code}: vB{a.block_index + 1} L{a.level} (WR {a.win_rate_pct()}%)"
+        for a in top_agents
+    ]
+    return (
+        f"{E_ROBOT} 30 Strategy Agents (Virtual vB1..vB7 | REAL Blocks: {state.real_block_count})\n"
+        f"{sniper_txt}\n"
+        f"{E_PIN} vB4+ Agents: {vb4_line}\n\n"
+        f"{E_INFO} Top 8 by Virtual Block/Level:\n" + "\n".join(f" {r}" for r in rows)
+    )
+
+
 def _format_info_text() -> str:
     mode_str = f"{state.mode} ({'RUN' if state.auto_bet_on else 'STOP'})"
     sig_str = f"ON ({WINGO_POLL_INTERVAL:g}s)" if state.signal_on else "OFF"
@@ -857,19 +1014,15 @@ def _format_info_text() -> str:
         arm_str = "Armed" if state.trx_armed_by_win else "Wait-1st-WIN"
         game_label = f"TRX Direct Bet ({src_info['short']} #{src_info['topic_id']} | {trx_listener_str} | {arm_str})"
     else:
-        game_label = f"WINGO 30S (TRX Src: {src_info['short']} #{src_info['topic_id']})"
+        sniper_ag = state.get_agent(state.sniper_agent_id)
+        ag_tag = f"Sniper:{sniper_ag.code}(vB{sniper_ag.block_index + 1})" if (state.sniper_active and sniper_ag) else "Sniper:Wait-vB4"
+        game_label = f"WINGO 30S (30 Agents vB1-vB7 | {ag_tag} | R-Blocks:{state.real_block_count})"
     bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_balance is None else f"{state.target_balance:,.2f}"
     dir_label = "FOLLOW (အတည့်)" if state.bet_direction == "FOLLOW" else "REVERSE (ပြောင်းပြန်)"
     flip_cfg = "ON" if state.auto_flip_2blocks else "OFF"
     b0_cfg = "ON" if state.b0_gate_on else "OFF"
     active_lvl = state.active_bet_level()
-
-    b1, b2, b3, b4 = state.block_steps
-    b1_mark = f" {E_WIN} (Active)" if state.block_index == 0 else ""
-    b2_mark = f" {E_WIN} (Active)" if state.block_index == 1 else ""
-    b3_mark = f" {E_WIN} (Active)" if state.block_index == 2 else ""
-    b4_mark = f" {E_WIN} (Active)" if state.block_index == 3 else ""
 
     tot_games = state.wins + state.losses
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
@@ -878,12 +1031,10 @@ def _format_info_text() -> str:
         status_line = f"{E_WAIT} Wait {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins: {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} -> Next B{state.pending_block_target_after_5_wins + 1}\n"
     elif state.mode == "REAL" and state.b0_gate_on and not state.block_armed_by_loss:
         status_line = f"{E_WAIT} B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)\n"
-    elif state.block_index == 0 and state.mode == "REAL" and state.b0_gate_on and state.block_armed_by_loss:
-        status_line = f"{E_PIN} B1 Wins to B0: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
-    elif state.block_index > 0:
-        status_line = f"{E_PIN} B{state.block_index + 1} Wins to B1: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
+    elif state.active_game == "WINGO" and state.mode == "REAL" and not state.sniper_active:
+        status_line = f"{E_WAIT} Sniper: Waiting for Agent (A01-A30) to reach vB4 (L1) -> Start REAL B1 (L1)\n"
     else:
-        status_line = ""
+        status_line = f"{E_PIN} R:B{state.block_index + 1} Wins to Reset: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
 
     if state.auto_flip_2blocks:
         flip_note = " (Flip after 5 wins)" if state.flip_direction_on_next_block else ""
@@ -900,19 +1051,21 @@ def _format_info_text() -> str:
         else ""
     )
 
+    block_lines: List[str] = []
+    for idx, row in enumerate(state.block_steps):
+        mark = f" {E_WIN} (Active)" if state.block_index == idx else ""
+        block_lines.append(f"{E_BRICK} B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}{mark}")
+
     return (
-        f"{E_INFO} INFO (CTW + 5D-ESN | 4 Blocks x105)\n"
+        f"{E_INFO} INFO (30 Agents vB1-vB7 | REAL {state.real_block_count} Blocks)\n"
         f"{E_GAME} Game: {game_label} | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str}\n"
-        f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | B{state.block_index + 1}\n"
+        f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | R:B{state.block_index + 1}\n"
         f"{E_TARGET} Bet Mode: {dir_label}\n"
         f"{lost_blk_line}"
         f"{status_line}"
         f"{split_line}"
         f"{E_MONEY} Bal: {bal_val:,.2f} | {E_CASH} P/L: {state.net_pnl:+.2f} | {E_TARGET} TgtBal: {tgt_str}\n\n"
-        f"{E_BRICK} B1: {b1[0]:,} / {b1[1]:,} / {b1[2]:,}{b1_mark}\n"
-        f"{E_BRICK} B2: {b2[0]:,} / {b2[1]:,} / {b2[2]:,}{b2_mark}\n"
-        f"{E_BRICK} B3: {b3[0]:,} / {b3[1]:,} / {b3[2]:,}{b3_mark}\n"
-        f"{E_BRICK} B4: {b4[0]:,} / {b4[1]:,} / {b4[2]:,}{b4_mark}"
+        + "\n".join(block_lines)
     )
 
 
@@ -952,13 +1105,13 @@ async def _apply_win_progression(app: Application, game_tag: str) -> None:
     if state.waiting_for_5_wins:
         state.signal_win_streak += 1
         if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-            target_b = min(MAX_BLOCK_INDEX, state.pending_block_target_after_5_wins)
+            target_b = min(state.max_real_block_index(), state.pending_block_target_after_5_wins)
             state.block_index = target_b
             state.current_level = 1
             state.rev_level = 1
+            state.block_wins_count = 0
             state.waiting_for_5_wins = False
             state.signal_win_streak = 0
-            state.block_wins_count = 0
             if state.resume_b1_after_5_wins and target_b == 0:
                 state.block_armed_by_loss = True
                 state.resume_b1_after_5_wins = False
@@ -967,12 +1120,12 @@ async def _apply_win_progression(app: Application, game_tag: str) -> None:
             state.rev_level = 1
             await _send_bet_log(
                 app,
-                f"{E_WIN} [{game_tag}] {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} Wins reached! Advancing to B{state.block_index + 1} (Range {state.range_label}){flip_msg}.",
+                f"{E_WIN} [{game_tag}] {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} Wins reached! Advancing to R:B{state.block_index + 1} (5W reset to 0/5, Range {state.range_label}){flip_msg}.",
             )
         else:
             await _send_bet_log(
                 app,
-                f"{E_WAIT} [{game_tag}] {state.bet_direction} Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for B{state.pending_block_target_after_5_wins + 1}).",
+                f"{E_WAIT} [{game_tag}] {state.bet_direction} Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for R:B{state.pending_block_target_after_5_wins + 1}).",
             )
 
 
@@ -980,14 +1133,13 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     if prev_lvl < state.level_max:
         return
 
-    # In REAL mode with B0 gate ON, losing up to level_max in B0 waits for 5 wins before arming B1 real bets
     if state.mode == "REAL" and state.b0_gate_on and not state.block_armed_by_loss:
         state.block_index = 0
         state.current_level = 1
         state.rev_level = 1
+        state.block_wins_count = 0
         state.waiting_for_5_wins = True
         state.signal_win_streak = 0
-        state.block_wins_count = 0
         state.pending_block_target_after_5_wins = 0
         state.resume_b1_after_5_wins = True
         await _send_bet_log(
@@ -1005,7 +1157,8 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
             next_dir = "REVERSE" if state.bet_direction == "FOLLOW" else "FOLLOW"
             flip_note = f" [{BLOCKS_TO_FLIP_DIRECTION} blocks lost -> will switch {state.bet_direction} to {next_dir} after {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins]"
 
-    if state.block_index >= MAX_BLOCK_INDEX:
+    max_r_idx = state.max_real_block_index()
+    if state.block_index >= max_r_idx:
         bal = state.active_balance()
         if state.split_active and state.reserved_balance > 0:
             bal = round(bal + state.reserved_balance, 2)
@@ -1018,81 +1171,177 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
                 if state.cached_real_balance is not None:
                     state.cached_real_balance = bal
 
-        state.block_index = 0
-        state.current_level = 1
-        state.rev_level = 1
+        state.reset_sniper_cycle()
         state.waiting_for_5_wins = state.b0_gate_on
-        state.signal_win_streak = 0
-        state.block_wins_count = 0
-        state.pending_block_target_after_5_wins = 0
         state.resume_b1_after_5_wins = state.b0_gate_on
         state.block_armed_by_loss = not state.b0_gate_on
         details = _apply_rebalance_for_balance(bal)
-        wait_txt = (
-            f"waiting {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to resume B1"
-            if state.b0_gate_on
-            else "B0 gate OFF -> ready on B1"
-        )
         await _send_bet_log(
             app,
-            f"{E_WARN} [{game_tag}] B{MAX_BLOCK_INDEX + 1} max (L{state.level_max}) lost!{flip_note} Rebalanced with full available pool & {wait_txt}:\n{details}",
+            f"{E_WARN} [{game_tag}] Max REAL block R:B{max_r_idx + 1} (L{state.level_max}) lost!{flip_note} Resetting Sniper & rebalanced:\n{details}",
         )
         return
 
     if not state.waiting_for_5_wins:
         state.waiting_for_5_wins = True
         state.signal_win_streak = 0
-        state.pending_block_target_after_5_wins = min(MAX_BLOCK_INDEX, state.block_index + 1)
+        state.pending_block_target_after_5_wins = min(max_r_idx, state.block_index + 1)
         await _send_bet_log(
             app,
-            f"{E_WARN} [{game_tag}] Range {state.range_label} max (L{state.level_max}) lost on B{state.block_index + 1} ({state.bet_direction}).{flip_note} "
-            f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins -> B{state.pending_block_target_after_5_wins + 1}.",
+            f"{E_WARN} [{game_tag}] Range {state.range_label} max (L{state.level_max}) lost on R:B{state.block_index + 1} ({state.bet_direction}).{flip_note} "
+            f"Pausing bet & waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins -> R:B{state.pending_block_target_after_5_wins + 1} (5W will reset to 0/5).",
         )
 
 
-def _record_block_win_and_check_b0(mode: str) -> str:
+def _record_block_win_and_check_reset(app_mode: str) -> Tuple[str, bool]:
     """
-    Counts wins within the active block/range:
-    - On B1 (block_index == 0) in REAL mode (when armed and B0 gate is ON): 5 wins returns to B0 (unarmed).
-    - On B2..B4 (block_index > 0): 5 wins returns to B1 (and B0 in REAL mode if B0 gate is ON).
+    Returns (message_note, completed_5_wins_cycle).
+    When 5 wins are completed in the active REAL block, returns True so caller resets Sniper
+    and waits for the next agent reaching vB4.
     """
-    if state.block_index == 0 and mode == "REAL" and state.b0_gate_on and state.block_armed_by_loss:
-        state.block_wins_count += 1
-        if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-            state.block_wins_count = 0
+    state.block_wins_count += 1
+    if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+        done_b = state.block_index + 1
+        state.reset_sniper_cycle()
+        if app_mode == "REAL" and state.b0_gate_on:
             state.block_armed_by_loss = False
-            state.consecutive_lost_blocks = 0
-            state.flip_direction_on_next_block = False
+        return (
+            f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on R:B{done_b} completed! "
+            f"Resetting & waiting for next Agent reaching vB4 (L1).",
+            True,
+        )
+    return (
+        f"\n{E_PIN} R:B{state.block_index + 1} Win progress: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}",
+        False,
+    )
+
+
+def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[VirtualAgentState]:
+    """
+    Settles each agent's virtual prediction for `latest_issue` using the agent's own
+    vB1..vB7 progression and 5-win rules. Returns list of agents newly reaching vB4 (L1).
+    """
+    newly_at_vb4: List[VirtualAgentState] = []
+    for ag in state.agents:
+        if not ag.pending_issue or not _issue_matches(ag.pending_issue, latest_issue):
+            continue
+        p_side = ag.pending_side
+        p_lvl = ag.pending_level
+        p_in_range = ag.pending_in_range
+        ag.pending_issue = ""
+
+        won = (p_side == latest_bs)
+        if won:
+            ag.total_wins += 1
+            if ag.waiting_for_5_wins:
+                ag.win_streak_wait += 1
+                if ag.win_streak_wait >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+                    target_vb = min(VIRTUAL_AGENT_MAX_BLOCKS - 1, ag.pending_block_target)
+                    prev_vb = ag.block_index
+                    ag.block_index = target_vb
+                    ag.level = 1
+                    ag.wins_in_block = 0
+                    ag.waiting_for_5_wins = False
+                    ag.win_streak_wait = 0
+                    if target_vb == SNIPER_TRIGGER_VBLOCK_INDEX and prev_vb < SNIPER_TRIGGER_VBLOCK_INDEX:
+                        newly_at_vb4.append(ag)
+            else:
+                ag.level = 1
+                if p_in_range:
+                    ag.wins_in_block += 1
+                    if ag.block_index >= 2 and ag.wins_in_block >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+                        # vB3 (or higher) reached 5 wins -> drop back to vB1
+                        ag.reset_to_vb1()
+                    elif ag.wins_in_block >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+                        ag.wins_in_block = 0
+        else:
+            ag.total_losses += 1
+            if not ag.waiting_for_5_wins:
+                next_l = p_lvl + 1
+                if next_l > state.level_max:
+                    # Full block (up to level_max) lost -> reset 5-win count & wait 5 wins for next vBlock
+                    ag.wins_in_block = 0
+                    ag.level = 1
+                    ag.waiting_for_5_wins = True
+                    ag.win_streak_wait = 0
+                    ag.pending_block_target = min(VIRTUAL_AGENT_MAX_BLOCKS - 1, ag.block_index + 1)
+                else:
+                    ag.level = max(state.level_min, next_l)
+
+    return newly_at_vb4
+
+
+async def _sync_sniper_with_virtual_agents(
+    app: Application,
+    newly_at_vb4: List[VirtualAgentState],
+    short_issue: str,
+) -> None:
+    if state.active_game != "WINGO" or state.mode != "REAL":
+        return
+
+    if not state.sniper_active:
+        if newly_at_vb4:
+            chosen = max(newly_at_vb4, key=lambda a: (a.win_rate_pct(), a.total_wins - a.total_losses))
+            state.sniper_active = True
+            state.sniper_agent_id = chosen.agent_id
+            state.sniper_last_vb_idx = chosen.block_index
+            state.block_index = 0  # vB4 == REAL B1
             state.current_level = 1
             state.rev_level = 1
-            return (
-                f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B1 completed -> "
-                f"Returned to B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)!"
-            )
-        return f"\n{E_PIN} B1 Win progress to B0: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}"
-
-    if state.block_index > 0:
-        state.block_wins_count += 1
-        if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-            prev_b = state.block_index + 1
-            state.block_index = 0
             state.block_wins_count = 0
+            state.waiting_for_5_wins = False
+            state.signal_win_streak = 0
             state.consecutive_lost_blocks = 0
             state.flip_direction_on_next_block = False
-            if mode == "REAL" and state.b0_gate_on:
-                state.block_armed_by_loss = False
-                return (
-                    f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{prev_b} completed -> "
-                    f"Returned to B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)!"
-                )
-            return f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{prev_b} completed -> Returned to B1!"
-        return f"\n{E_PIN} B{state.block_index + 1} Win progress: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}"
+            await _send_bet_log(
+                app,
+                f"{E_ALERT} SNIPER TRIGGERED [{chosen.code}  {chosen.name}] at {short_issue}!\n"
+                f" Virtual: vB{chosen.block_index + 1} (L{chosen.level}) | WR: {chosen.win_rate_pct()}%\n"
+                f" REAL Action: Start R:B1 (L1) | 5W target: 0/5",
+            )
+            await _send_signal_channel(
+                app,
+                f"{E_ALERT} SNIPER READY [{chosen.code}  {chosen.name}]\n"
+                f" Virtual: vB{chosen.block_index + 1} (L{chosen.level}) | WR: {chosen.win_rate_pct()}%\n"
+                f" REAL Action: Start R:B1 (L1)",
+            )
+        return
 
-    return ""
+    # Sniper is already active on an agent; follow its virtual block progression:
+    # vB4 -> R:B1, vB5 -> R:B2, vB6 -> R:B3, vB7 -> R:B4
+    ag = state.get_agent(state.sniper_agent_id)
+    if ag is None:
+        state.reset_sniper_cycle()
+        return
+
+    if ag.block_index < SNIPER_TRIGGER_VBLOCK_INDEX:
+        state.reset_sniper_cycle()
+        await _send_bet_log(
+            app,
+            f"{E_INFO} Sniper {ag.code} dropped below vB4 (now vB{ag.block_index + 1}). Resetting REAL & waiting for next vB4 agent.",
+        )
+        return
+
+    mapped_r_idx = min(state.max_real_block_index(), ag.block_index - SNIPER_TRIGGER_VBLOCK_INDEX)
+    if mapped_r_idx > state.block_index:
+        # Agent advanced to a higher virtual block (e.g., vB5 -> R:B2):
+        # Reset REAL 5-win count to 0 and start new REAL block at L1
+        state.block_index = mapped_r_idx
+        state.current_level = 1
+        state.rev_level = 1
+        state.block_wins_count = 0
+        state.waiting_for_5_wins = False
+        state.signal_win_streak = 0
+        state.sniper_last_vb_idx = ag.block_index
+        await _send_bet_log(
+            app,
+            f"{E_WARN} Sniper {ag.code} advanced to vB{ag.block_index + 1} -> REAL advances to R:B{state.block_index + 1} (L1) | 5W reset to 0/5.",
+        )
 
 
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
     short_issue = latest_issue[-3:]
+    newly_at_vb4 = _update_virtual_agents_on_result(latest_issue, latest_bs)
 
     sig_pending = state.pending_signal
     sig_won: Optional[bool] = None
@@ -1102,6 +1351,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             state.pending_signal = None
             sig_side = str(sig_pending.get("side", "B")).upper()
             sig_lvl = int(sig_pending.get("level", 1))
+            sig_ag_code = str(sig_pending.get("agent_code", "A30"))
             rev_side = "S" if sig_side == "B" else "B"
             prev_rev_lvl = state.rev_level
             tag = f"{sig_side}{sig_lvl}"
@@ -1114,10 +1364,18 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 state.rev_level = max(1, prev_rev_lvl + 1)
 
             if sig_won:
-                await _send_signal_channel(app, f"{E_WIN} WIN \u2014 {short_issue} ({tag}) {E_CELEB}")
+                await _send_signal_channel(
+                    app,
+                    f"{E_WIN} WIN \u2022 {short_issue} (Result: {latest_bs}) | {sig_ag_code} ({tag}) | R:B{state.block_index + 1} Wins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} {E_CELEB}",
+                )
                 state.current_level = 1
             else:
-                state.current_level = max(1, sig_lvl + 1)
+                next_sl = max(1, sig_lvl + 1)
+                state.current_level = next_sl
+                await _send_signal_channel(
+                    app,
+                    f"{E_LOSS} LOSS \u2022 {short_issue} (Result: {latest_bs}) | {sig_ag_code} ({tag} -> L{next_sl}) | R:B{state.block_index + 1} Wins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}",
+                )
 
             dir_won = rev_won if state.bet_direction == "REVERSE" else sig_won
             dir_prev_lvl = prev_rev_lvl if state.bet_direction == "REVERSE" else sig_lvl
@@ -1128,6 +1386,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 await _apply_loss_progression(app, "WINGO 30S", dir_prev_lvl)
 
     pending = state.pending_bet
+    completed_5w_reset = False
     if pending:
         p_bet_issue = str(pending.get("issue", ""))
         if _issue_matches(p_bet_issue, latest_issue):
@@ -1136,6 +1395,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             amt = float(pending["amount"])
             mode = pending["mode"]
             bet_dir = str(pending.get("direction", "FOLLOW")).upper()
+            bet_lvl = int(pending.get("level", 1))
             won = (side == latest_bs)
 
             if won:
@@ -1149,7 +1409,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                     if state.cached_real_balance is not None:
                         state.cached_real_balance = state.real_balance
 
-                extra_note = _record_block_win_and_check_b0(mode)
+                extra_note, completed_5w_reset = _record_block_win_and_check_reset(mode)
 
                 await _send_bet_log(
                     app,
@@ -1159,11 +1419,18 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             else:
                 state.net_pnl = round(state.net_pnl - amt, 2)
                 state.losses += 1
+                lvl_note = ""
+                if bet_lvl >= state.level_max:
+                    state.block_wins_count = 0
+                    lvl_note = f"\n{E_WARN} Full block (up to L{state.level_max}) lost -> 5W count reset to 0/5."
                 await _send_bet_log(
                     app,
                     f"{E_LOSS} LOSS [WINGO 30S | {mode} | {bet_dir}] \u2022 {short_issue} (Result: {latest_bs}) | -{amt:.2f}\n"
-                    f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}",
+                    f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{lvl_note}",
                 )
+
+    if not completed_5w_reset:
+        await _sync_sniper_with_virtual_agents(app, newly_at_vb4, short_issue)
 
     if sig_won is not None:
         await _check_auto_rebalance_10pct(app)
@@ -1185,11 +1452,31 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
 
     await _settle_pending_if_resolved(app, latest_issue, latest_bs)
 
-    side, _, _, _, _ = state.predict_side(items)
-    bet_side = state.resolve_bet_side(side)
-    side_word = "BIG" if bet_side == "B" else "SMALL"
     next_issue = str(int(latest_issue) + 1) if latest_issue.isdigit() else latest_issue
     short_next = next_issue[-3:]
+
+    # Record virtual predictions for all 30 agents on `next_issue`
+    agent_preds = state.compute_all_agent_predictions(items)
+    for ag in state.agents:
+        p_side = agent_preds.get(ag.agent_id, "B")
+        in_rng = (not ag.waiting_for_5_wins) and (state.level_min <= ag.level <= state.level_max)
+        ag.pending_issue = next_issue
+        ag.pending_side = p_side
+        ag.pending_level = ag.level
+        ag.pending_in_range = in_rng
+
+    sniper_ag = state.get_agent(state.sniper_agent_id)
+    if state.mode == "REAL" and state.sniper_active and sniper_ag is not None:
+        side = agent_preds.get(sniper_ag.agent_id, "B")
+        ag_code = sniper_ag.code
+        vb_tag = f"vB{sniper_ag.block_index + 1}"
+    else:
+        side, _, _, _, _ = state.predict_side(items)
+        ag_code = sniper_ag.code if sniper_ag else "A30"
+        vb_tag = f"vB{sniper_ag.block_index + 1}" if sniper_ag else "Meta"
+
+    bet_side = state.resolve_bet_side(side)
+    side_word = "BIG" if bet_side == "B" else "SMALL"
 
     sig_lvl = state.current_level
     bet_lvl = state.active_bet_level()
@@ -1201,15 +1488,23 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             "issue": next_issue,
             "side": side,
             "level": sig_lvl,
+            "agent_code": ag_code,
         }
         if state.signal_on:
-            await _send_signal_channel(app, f"{short_next} \u2014 {side}{sig_lvl}")
+            await _send_signal_channel(
+                app,
+                f"{E_TARGET} {short_next} \u2014 {side_word} (L{sig_lvl}) | Agent: {ag_code} [{vb_tag} \u2192 R:B{blk}]",
+            )
 
     if await _check_and_stop_if_target_reached(app, "WINGO 30S"):
         return
 
     if not state.auto_bet_on:
         print(f"[WINGO_SKIP_BET] next={short_next} auto_bet_on=False", flush=True)
+        return
+
+    if state.mode == "REAL" and not state.sniper_active:
+        print(f"[WINGO_WAIT_SNIPER] next={short_next} waiting for agent reaching vB4", flush=True)
         return
 
     if not state.can_place_block_bet():
@@ -1271,8 +1566,8 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             }
             await _send_bet_log(
                 app,
-                f"{E_TARGET} BET [WINGO 30S | REAL | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (Sig:{side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
-                f"{E_MONEY} Amount: {amt:,} | Block {blk}",
+                f"{E_TARGET} BET [WINGO 30S | REAL | {state.bet_direction} | {ag_code} {vb_tag}] \u2022 {short_next} \u2014 {side_word} (L{bet_lvl} | Range {state.range_label})\n"
+                f"{E_MONEY} Amount: {amt:,} | R:B{blk} (5W: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET})",
             )
         else:
             await _send_bet_log(
@@ -1298,7 +1593,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
 
 
-# --- TRX Direct Bet + WIN-First Cycle + Active-Signal WIN/LOSS + Sequential 1,2,3... Level & 5-Win Block Rules (typeId=13) ---
+# --- TRX Direct Bet ---
 
 async def _handle_trx_channel_win(app: Application) -> None:
     open_bet = state.trx_open_bet
@@ -1326,7 +1621,7 @@ async def _handle_trx_channel_win(app: Application) -> None:
             if state.cached_real_balance is not None:
                 state.cached_real_balance = state.real_balance
 
-        extra_note = _record_block_win_and_check_b0(mode)
+        extra_note, _ = _record_block_win_and_check_reset(mode)
 
         await _send_bet_log(
             app,
@@ -1425,11 +1720,6 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
     side_word = "BIG" if bet_side == "B" else "SMALL"
     blk = state.block_index + 1
 
-    print(
-        f"[TRX_BET_NOW] suffix={suffix} raw_side={raw_side} -> bet={bet_side}{bet_lvl}({state.bet_direction}) blk=B{blk} mode={state.mode} auto={state.auto_bet_on}",
-        flush=True,
-    )
-
     if await _check_and_stop_if_target_reached(app, "TRX"):
         return
 
@@ -1443,7 +1733,6 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
     }
 
     if not state.can_place_block_bet():
-        print(f"[TRX_SKIP_B0] suffix={suffix} waiting loss/5-wins to B1", flush=True)
         return
 
     if state.waiting_for_5_wins:
@@ -1552,7 +1841,7 @@ async def _wingo_poll_loop(app: Application) -> None:
 
 
 async def _trx_signal_dispatcher_loop(app: Application) -> None:
-    print("[TRX] Direct bet dispatcher ready (WIN-first arming + active-signal WIN/LOSS + 1,2,3... levels + 5-win block rules).", flush=True)
+    print("[TRX] Direct bet dispatcher ready.", flush=True)
     while True:
         try:
             if state.active_game != "TRX":
@@ -1627,7 +1916,6 @@ async def _telethon_listener_loop() -> None:
                         state.trx_armed_by_win = True
                         state.trx_has_active_signal = False
                         state.trx_win_queue.put_nowait(time.time())
-                        print(f"[TELETHON_WIN] src={state.trx_signal_source} topic={topic_id} WIN queued (armed & window closed).", flush=True)
                     return
 
                 parsed = _parse_trx_signal_text(txt)
@@ -1643,17 +1931,12 @@ async def _telethon_listener_loop() -> None:
                         "side": side,
                         "received_at": time.time(),
                     })
-                    print(
-                        f"[TELETHON_RX] src={state.trx_signal_source} topic={topic_id} queued suffix={suffix} side={side} armed={state.trx_armed_by_win} active_game={state.active_game}",
-                        flush=True,
-                    )
                     return
 
                 if _is_trx_waiting_message(txt):
                     if state.trx_has_active_signal:
                         state.trx_has_active_signal = False
                         state.trx_loss_queue.put_nowait(time.time())
-                        print(f"[TELETHON_WAIT] src={state.trx_signal_source} topic={topic_id} active signal closed as LOSS on Waiting message.", flush=True)
                     return
 
             await tg_client.run_until_disconnected()
@@ -1686,7 +1969,6 @@ async def _set_trx_signal_source(update: Update, source_key: str) -> None:
     state.trx_signal_source = key
     state.reset_trx_cycle(require_initial_win=True)
     info = state.active_trx_source_info()
-    print(f"[SIGSRC_SET] source={state.trx_signal_source} topic_id={info['topic_id']}", flush=True)
     wait_note = " | Waiting for 1st WIN" if state.active_game == "TRX" else ""
 
     if update.message:
@@ -1707,13 +1989,36 @@ async def cmd_trxsrc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await _set_trx_signal_source(update, next_key)
 
 
+async def _toggle_real_block_count(update: Update, target_blocks: Optional[int] = None) -> None:
+    if update.effective_chat:
+        state.chat_ids.add(update.effective_chat.id)
+    _close_submenus()
+
+    if target_blocks in (3, 4):
+        state.real_block_count = target_blocks
+    else:
+        state.real_block_count = 3 if state.real_block_count == 4 else 4
+
+    state.block_steps = _compute_block_steps_from_balance(state.active_balance(), state.real_block_count)
+    if state.block_index > state.max_real_block_index():
+        state.block_index = state.max_real_block_index()
+
+    div_note = "49 (1+2+4 blocks)" if state.real_block_count == 3 else "105 (1+2+4+8 blocks)"
+    if update.message:
+        await update.message.reply_text(
+            f"{E_BRICK} REAL Block Split set to {state.real_block_count} Blocks ({div_note}).\n"
+            f"Virtual Agents still run vB1..vB7.",
+            reply_markup=_reply_keyboard(),
+        )
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     _close_submenus()
     if update.message:
         await update.message.reply_text(
-            f"{E_ROBOT} Bot Ready (WINGO 30S / TRX Direct Bet).",
+            f"{E_ROBOT} Bot Ready (WINGO 30 Agents vB1-vB7 / TRX Direct Bet).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1768,20 +2073,23 @@ async def cmd_info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text(_format_info_text(), reply_markup=_reply_keyboard())
 
 
+async def cmd_agents(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat:
+        state.chat_ids.add(update.effective_chat.id)
+    if update.message:
+        await update.message.reply_text(_format_agents_summary(), reply_markup=_reply_keyboard())
+
+
 async def cmd_real(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
     state.mode = "REAL"
     state.block_armed_by_loss = not state.b0_gate_on
+    state.reset_sniper_cycle()
     _close_submenus()
     if update.message:
-        b0_desc = (
-            f"B0: Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1"
-            if state.b0_gate_on
-            else "B0 Gate OFF: Direct B1 (L1) enabled"
-        )
         await update.message.reply_text(
-            f"Switched to REAL mode ({b0_desc}).",
+            f"Switched to REAL mode ({state.real_block_count} REAL Blocks | Sniper waits for Agent reaching vB4 -> R:B1).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1839,16 +2147,13 @@ async def _toggle_b0_gate(update: Update, enable: Optional[bool] = None) -> None
     state.b0_gate_on = (not state.b0_gate_on) if enable is None else bool(enable)
     if state.b0_gate_on:
         state.block_armed_by_loss = False
-        status_txt = (
-            f"ON (REAL mode မှာ B0 gate ဖွင့်ထားသည် — L{state.level_max} ရှုံးပြီး "
-            f"{REQUIRED_WINS_TO_ADVANCE_OR_RESET} win စောင့်မှ B1 စမည်)"
-        )
+        status_txt = "ON"
     else:
         state.block_armed_by_loss = True
         state.waiting_for_5_wins = False
         state.signal_win_streak = 0
         state.resume_b1_after_5_wins = False
-        status_txt = "OFF (B0 gate ပိတ်ထားသည် — 5 win မစောင့်ဘဲ B1/L1 ကနေ တိုက်ရိုက် bet ခွင့်ပြုမည်)"
+        status_txt = "OFF"
     if update.message:
         await update.message.reply_text(
             f"{E_TARGET} Block 0 Gate: {status_txt}",
@@ -1879,31 +2184,20 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     state.auto_bet_on = True
+    state.reset_sniper_cycle()
     if state.mode == "REAL":
         state.block_armed_by_loss = not state.b0_gate_on
     state.resume_b1_after_5_wins = False
-    state.waiting_for_5_wins = False
-    state.signal_win_streak = 0
-    state.block_wins_count = 0
-    state.consecutive_lost_blocks = 0
-    state.flip_direction_on_next_block = False
     if state.active_game == "TRX":
         state.reset_trx_cycle(require_initial_win=True)
-    else:
-        state.current_level = 1
-        state.rev_level = 1
     if update.message:
         extra = ""
-        if state.mode == "REAL":
-            extra += (
-                f" | B0: Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1"
-                if state.b0_gate_on
-                else " | B0 Gate: OFF"
-            )
-        if state.active_game == "TRX":
-            extra += " | Waiting for 1st WIN"
+        if state.active_game == "WINGO" and state.mode == "REAL":
+            extra = " | Sniper waits for vB4 agent -> R:B1 (L1)"
+        elif state.active_game == "TRX":
+            extra = " | Waiting for 1st WIN"
         await update.message.reply_text(
-            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | {state.bet_direction} | Flip2B: {'ON' if state.auto_flip_2blocks else 'OFF'} | B0: {'ON' if state.b0_gate_on else 'OFF'} | Range {state.range_label} | B{state.block_index + 1} | L{state.active_bet_level()}){extra}.",
+            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | Blocks:{state.real_block_count} | Range {state.range_label}){extra}.",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1916,7 +2210,7 @@ async def cmd_autobet_off(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(f"{E_STOP} Auto-Bet STOPPED.", reply_markup=_reply_keyboard())
 
 
-async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
     if update.effective_chat:
@@ -1940,7 +2234,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             else:
                 state.target_balance = round(val, 2)
                 await update.message.reply_text(
-                    f"{E_TARGET} Target Balance set to {state.target_balance:,.2f}. Bot will auto-stop when balance reaches {state.target_balance:,.2f}.",
+                    f"{E_TARGET} Target Balance set to {state.target_balance:,.2f}.",
                     reply_markup=_reply_keyboard(),
                 )
         except ValueError:
@@ -1986,8 +2280,16 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"Select Range (Current: {state.range_label}):",
             reply_markup=_reply_keyboard(),
         )
+    elif low.startswith("blocks"):
+        if "3" in low:
+            await _toggle_real_block_count(update, 3)
+        elif "4" in low:
+            await _toggle_real_block_count(update, 4)
+        else:
+            await _toggle_real_block_count(update, None)
+    elif low == "agents":
+        await cmd_agents(update, context)
     elif low.startswith("sigsrc") or low in ("mistake", "pioneer", "pioneer plus"):
-        print(f"[SIGSRC_BTN] raw={raw!r} current={state.trx_signal_source}", flush=True)
         if low in ("pioneer", "pioneer plus"):
             await _set_trx_signal_source(update, "pioneer")
         elif low == "mistake":
@@ -2016,7 +2318,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.signal_win_streak = 0
         _close_submenus()
         await update.message.reply_text(
-            f"Range updated: {state.range_label} (Bet on L{l_min}-L{l_max}; >L{l_max} waits {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins -> next Block)",
+            f"Range updated: {state.range_label} (Bet on L{l_min}-L{l_max})",
             reply_markup=_reply_keyboard(),
         )
     elif low == "back":
@@ -2043,16 +2345,14 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         _, msg = await _perform_rebalance(reset_block=True)
         await update.message.reply_text(msg, reply_markup=_reply_keyboard())
     elif low == "reset":
-        state.current_level = 1
-        state.rev_level = 1
-        state.block_index = 0
-        state.block_steps = [row[:] for row in DEFAULT_BLOCK_STEPS]
-        state.waiting_for_5_wins = False
-        state.signal_win_streak = 0
-        state.block_wins_count = 0
+        for ag in state.agents:
+            ag.reset_to_vb1()
+            ag.total_wins = 0
+            ag.total_losses = 0
+            ag.pending_issue = ""
+        state.reset_sniper_cycle()
+        state.block_steps = _compute_block_steps_from_balance(state.active_balance(), state.real_block_count)
         state.resume_b1_after_5_wins = False
-        state.consecutive_lost_blocks = 0
-        state.flip_direction_on_next_block = False
         state.block_armed_by_loss = not state.b0_gate_on
         state.reserved_balance = 0.0
         state.split_active = False
@@ -2061,7 +2361,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.losses = 0
         state.reset_trx_cycle(require_initial_win=True)
         state.last_rebalance_balance = state.active_balance()
-        await update.message.reply_text("State reset.", reply_markup=_reply_keyboard())
+        await update.message.reply_text("All 30 agents & REAL state reset.", reply_markup=_reply_keyboard())
     elif low.startswith("target"):
         state.awaiting_target_amount = True
         cur_t = "OFF" if state.target_balance is None else f"{state.target_balance:,.2f}"
@@ -2071,7 +2371,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif low.startswith("wingo"):
         state.active_game = "WINGO"
-        await update.message.reply_text("Active game: WINGO 30S (TRX paused)", reply_markup=_reply_keyboard())
+        await update.message.reply_text("Active game: WINGO 30S (30 Agents | TRX paused)", reply_markup=_reply_keyboard())
     elif low.startswith("trx"):
         state.active_game = "TRX"
         conn_note = "Connected" if state.telethon_connected else "Connecting..."
@@ -2094,81 +2394,16 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not query.message:
         return
 
-    if data == "cmd_login":
-        state.awaiting_username = True
-        state.awaiting_password = False
-        state.temp_username = ""
-        await query.message.reply_text("Enter Username / Phone (Example: 959682555335):")
-    elif data == "cmd_balance":
-        if state.mode == "VIRTUAL":
-            await query.message.reply_text(f"VIRTUAL Balance: {state.virtual_balance:,.2f}")
-        else:
-            ok, bal, note = await _fetch_real_balance_cached(force=False)
-            if ok:
-                suffix = f" ({note})" if note else ""
-                await query.message.reply_text(f"REAL Balance: {bal:,.2f}{suffix}")
-            else:
-                await query.message.reply_text(f"Balance error: {note}")
-    elif data == "cmd_info":
+    if data == "cmd_info":
         await query.message.reply_text(_format_info_text())
-    elif data == "cmd_toggle_mode":
-        state.mode = "REAL" if state.mode == "VIRTUAL" else "VIRTUAL"
-        if state.mode == "REAL":
-            state.block_armed_by_loss = not state.b0_gate_on
-        await query.message.reply_text(f"Switched to {state.mode} mode.", reply_markup=_reply_keyboard())
-    elif data == "cmd_toggle_direction":
-        state.bet_direction = "REVERSE" if state.bet_direction == "FOLLOW" else "FOLLOW"
-        await query.message.reply_text(f"Signal Bet Mode: {state.bet_direction}", reply_markup=_reply_keyboard())
-    elif data == "cmd_toggle_flip2b":
-        state.auto_flip_2blocks = not state.auto_flip_2blocks
-        state.consecutive_lost_blocks = 0
-        state.flip_direction_on_next_block = False
-        await query.message.reply_text(
-            f"Auto-Flip (2B): {'ON' if state.auto_flip_2blocks else 'OFF'}",
-            reply_markup=_reply_keyboard(),
-        )
-    elif data == "cmd_toggle_b0":
-        state.b0_gate_on = not state.b0_gate_on
-        if state.b0_gate_on:
-            state.block_armed_by_loss = False
-        else:
-            state.block_armed_by_loss = True
-            state.waiting_for_5_wins = False
-            state.signal_win_streak = 0
-            state.resume_b1_after_5_wins = False
-        await query.message.reply_text(
-            f"B0 Gate: {'ON' if state.b0_gate_on else 'OFF'}",
-            reply_markup=_reply_keyboard(),
-        )
-    elif data == "cmd_toggle_trx_source":
-        next_key = "pioneer" if state.trx_signal_source == "mistake" else "mistake"
-        state.trx_signal_source = next_key
-        state.reset_trx_cycle(require_initial_win=True)
-        info = state.active_trx_source_info()
-        await query.message.reply_text(
-            f"TRX Signal Source: {info['label']} (Topic #{info['topic_id']})",
-            reply_markup=_reply_keyboard(),
-        )
-    elif data == "cmd_toggle_autobet":
-        state.auto_bet_on = not state.auto_bet_on
-        if state.auto_bet_on:
-            if state.mode == "REAL":
-                state.block_armed_by_loss = not state.b0_gate_on
-            if state.active_game == "TRX":
-                state.reset_trx_cycle(require_initial_win=True)
-            else:
-                state.current_level = 1
-                state.rev_level = 1
-        await query.message.reply_text(
-            f"Auto-Bet: {'RUN' if state.auto_bet_on else 'STOP'}",
-            reply_markup=_reply_keyboard(),
-        )
+    elif data == "cmd_agents":
+        await query.message.reply_text(_format_agents_summary())
     elif data == "cmd_toggle_signal":
         state.signal_on = not state.signal_on
         await query.message.reply_text(f"Signal: {'ON' if state.signal_on else 'OFF'}")
 
 
-# --- Web Server (Render port binding + health check + optional webhook backup) ---
+# --- Web Server ---
 
 async def _health_handler(request: web.Request) -> web.Response:
     return web.Response(text="OK")
@@ -2236,6 +2471,7 @@ async def _run_all() -> None:
     app.add_handler(CommandHandler("login", cmd_login))
     app.add_handler(CommandHandler("balance", cmd_balance))
     app.add_handler(CommandHandler("info", cmd_info))
+    app.add_handler(CommandHandler("agents", cmd_agents))
     app.add_handler(CommandHandler("real", cmd_real))
     app.add_handler(CommandHandler("virtual", cmd_virtual))
     app.add_handler(CommandHandler("follow", cmd_follow))
@@ -2270,20 +2506,20 @@ async def _run_all() -> None:
         if ok_login and state.mode == "REAL":
             ok_bal, bal_val, _ = await _fetch_real_balance_cached(force=True)
             if ok_bal:
-                state.block_steps = _compute_block_steps_from_balance(bal_val)
+                state.block_steps = _compute_block_steps_from_balance(bal_val, state.real_block_count)
                 state.last_rebalance_balance = bal_val
         print(f"[BOOT_LOGIN] user={BOT_USERNAME} ok={ok_login} msg={login_msg!r}", flush=True)
 
     if state.auto_bet_on:
+        state.reset_sniper_cycle()
         if state.mode == "REAL":
             state.block_armed_by_loss = not state.b0_gate_on
         if state.active_game == "TRX":
             state.reset_trx_cycle(require_initial_win=True)
-        print(f"[BOOT_AUTO_BET] Auto-Bet enabled on boot ({state.active_game} | {state.mode}).", flush=True)
         extra = f" | {state.active_trx_source_info()['short']} | Waiting for 1st WIN" if state.active_game == "TRX" else ""
         await _send_bet_log(
             app,
-            f"{E_ROBOT} Bot Restarted & Auto-Bet STARTED ({state.active_game} | {state.mode} | {state.bet_direction} | Flip2B: {'ON' if state.auto_flip_2blocks else 'OFF'} | B0: {'ON' if state.b0_gate_on else 'OFF'} | Range {state.range_label} | B{state.block_index + 1}){extra}{login_note}",
+            f"{E_ROBOT} Bot Restarted & Auto-Bet STARTED ({state.active_game} | {state.mode} | Blocks:{state.real_block_count} | Range {state.range_label}){extra}{login_note}",
         )
 
     wingo_task = asyncio.create_task(_wingo_poll_loop(app))
