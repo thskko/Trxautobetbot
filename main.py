@@ -2666,4 +2666,125 @@ async def _trx_signal_webhook(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
 
     kind = str(body.get("kind") or body.get("event") or "signal").strip().lower()
-    
+    if kind == "win":
+        state.trx_armed_by_win = True
+        state.trx_has_active_signal = False
+        state.trx_win_queue.put_nowait(time.time())
+        return web.json_response({"ok": True, "kind": "win"})
+
+    if kind == "loss":
+        state.trx_has_active_signal = False
+        state.trx_loss_queue.put_nowait(time.time())
+        return web.json_response({"ok": True, "kind": "loss"})
+
+    suffix = str(body.get("issue_suffix") or body.get("suffix") or body.get("issue") or "").strip()
+    raw_side = str(body.get("side") or body.get("bet") or "").strip().upper()
+    if raw_side in ("BIG", "B"):
+        side = "B"
+    elif raw_side in ("SMALL", "S"):
+        side = "S"
+    else:
+        side = ""
+
+    if not suffix or not side:
+        return web.json_response({"ok": False, "error": "missing issue_suffix or side"}, status=400)
+
+    if state.trx_has_active_signal:
+        state.trx_has_active_signal = False
+        state.trx_loss_queue.put_nowait(time.time())
+    if state.trx_armed_by_win:
+        state.trx_has_active_signal = True
+
+    state.trx_signal_queue.put_nowait({
+        "issue_suffix": suffix,
+        "side": side,
+        "received_at": time.time(),
+    })
+    return web.json_response({"ok": True, "kind": "signal", "suffix": suffix, "side": side})
+
+
+async def _start_web_server() -> web.AppRunner:
+    port = int(os.getenv("PORT", "10000"))
+    app_web = web.Application()
+    app_web.router.add_get("/", _health_handler)
+    app_web.router.add_get("/health", _health_handler)
+    app_web.router.add_post("/webhook/trx", _trx_signal_webhook)
+
+    runner = web.AppRunner(app_web)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=port)
+    await site.start()
+    print(f"[BOOT] Web server listening on 0.0.0.0:{port}", flush=True)
+    return runner
+
+
+async def _run_all() -> None:
+    if not AUTO_BET_BOT_TOKEN:
+        raise RuntimeError("AUTO_BET_BOT_TOKEN / BOT_TOKEN / TELEGRAM_BOT_TOKEN is not set.")
+
+    runner = await _start_web_server()
+
+    tg_app = (
+        Application.builder()
+        .token(AUTO_BET_BOT_TOKEN)
+        .concurrent_updates(True)
+        .build()
+    )
+    tg_app.add_handler(CommandHandler("start", cmd_start))
+    tg_app.add_handler(CommandHandler("login", cmd_login))
+    tg_app.add_handler(CommandHandler("balance", cmd_balance))
+    tg_app.add_handler(CommandHandler("info", cmd_info))
+    tg_app.add_handler(CommandHandler("agents", cmd_agents))
+    tg_app.add_handler(CommandHandler("real", cmd_real))
+    tg_app.add_handler(CommandHandler("virtual", cmd_virtual))
+    tg_app.add_handler(CommandHandler("follow", cmd_follow))
+    tg_app.add_handler(CommandHandler("reverse", cmd_reverse))
+    tg_app.add_handler(CommandHandler("trxsrc", cmd_trxsrc))
+    tg_app.add_handler(CommandHandler("on", cmd_autobet_on))
+    tg_app.add_handler(CommandHandler("off", cmd_autobet_off))
+    tg_app.add_handler(CallbackQueryHandler(on_callback))
+    tg_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_message))
+
+    tasks: List[asyncio.Task[Any]] = []
+    try:
+        await tg_app.initialize()
+        await tg_app.start()
+        if tg_app.updater is not None:
+            await tg_app.updater.start_polling(drop_pending_updates=True)
+
+        if BOT_USERNAME and BOT_PASSWORD:
+            ok_login, login_msg = await state.client.login(BOT_USERNAME, BOT_PASSWORD)
+            print(f"[BOOT] Initial API login ok={ok_login} msg={login_msg!r}", flush=True)
+
+        tasks.append(asyncio.create_task(_wingo_poll_loop(tg_app), name="wingo_poll_loop"))
+        tasks.append(asyncio.create_task(_trx_signal_dispatcher_loop(tg_app), name="trx_dispatcher_loop"))
+        tasks.append(asyncio.create_task(_telethon_listener_loop(), name="telethon_listener_loop"))
+
+        print("[BOOT] All services started successfully.", flush=True)
+        await asyncio.Event().wait()
+    finally:
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if tg_app.updater is not None:
+            try:
+                await tg_app.updater.stop()
+            except Exception:
+                pass
+        try:
+            await tg_app.stop()
+            await tg_app.shutdown()
+        except Exception:
+            pass
+        await state.client.close()
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(_run_all())
+    except Exception:
+        print("[FATAL_CRASH] Unhandled exception in main.py:", flush=True)
+        traceback.print_exc()
+        raise
