@@ -1,4 +1,5 @@
 import asyncio
+import json
 import math
 import os
 import random
@@ -115,7 +116,8 @@ DEFAULT_BLOCK_STEPS_3: List[List[int]] = [
 ]
 
 TOTAL_AGENTS_COUNT = 1000
-META_AGENT_ID = TOTAL_AGENTS_COUNT + 1  # compatibility sentinel; not an agent
+AGENT_STATE_FILE = os.getenv("AGENT_STATE_FILE", "agent_state.json")
+META_AGENT_ID = TOTAL_AGENTS_COUNT  # compatibility only; no meta-vote agent is created
 DEFAULT_ENTRY_BLOCK = max(1, int(os.getenv("DEFAULT_ENTRY_BLOCK", "6")))
 
 RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
@@ -377,14 +379,19 @@ class VirtualAgentState:
         self.pending_block_target: int = 0
         self.total_wins: int = 0
         self.total_losses: int = 0
-        self.signal_history: List[Dict[str, Any]] = []
-        self.win_loss_history: List[str] = []
-        self.prediction_history: List[Dict[str, Any]] = []
-        self.last_signal: str = ""
         self.pending_issue: str = ""
         self.pending_side: str = "B"
         self.pending_level: int = 1
         self.pending_in_range: bool = False
+        self.signal_history: List[Dict[str, Any]] = []
+        self.prediction_history: List[Dict[str, Any]] = []
+        self.win_loss_history: List[Dict[str, Any]] = []
+        self.last_signal: str = ""
+
+    def add_history(self, bucket: List[Dict[str, Any]], item: Dict[str, Any]) -> None:
+        bucket.append(item)
+        if len(bucket) > 200:
+            del bucket[:-200]
 
     def reset_to_b1(self) -> None:
         self.block_index = 0
@@ -456,8 +463,61 @@ class BotState:
         self.agents: List[VirtualAgentState] = [
             VirtualAgentState(i + 1, STRATEGY_DEFS[i][0]) for i in range(TOTAL_AGENTS_COUNT)
         ]
-        self.lead_agent_id: int = META_AGENT_ID
+        self.lead_agent_id: int = 1
         self.locked_agent_id: Optional[int] = None
+        self.load_agent_state()
+
+    def save_agent_state(self) -> None:
+        payload = {
+            "version": 1,
+            "locked_agent_id": self.locked_agent_id,
+            "agents": [{
+                "agent_id": a.agent_id, "block_index": a.block_index, "level": a.level,
+                "range_wins": a.range_wins, "waiting_for_5_wins": a.waiting_for_5_wins,
+                "wait_5_wins": a.wait_5_wins, "pending_block_target": a.pending_block_target,
+                "total_wins": a.total_wins, "total_losses": a.total_losses,
+                "pending_issue": a.pending_issue, "pending_side": a.pending_side,
+                "pending_level": a.pending_level, "pending_in_range": a.pending_in_range,
+                "signal_history": a.signal_history[-200:],
+                "prediction_history": a.prediction_history[-200:],
+                "win_loss_history": a.win_loss_history[-200:], "last_signal": a.last_signal,
+            } for a in self.agents]
+        }
+        tmp = AGENT_STATE_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False)
+            os.replace(tmp, AGENT_STATE_FILE)
+        except Exception as exc:
+            print(f"[AGENT_STATE_SAVE_ERROR] {type(exc).__name__}: {exc}", flush=True)
+
+    def load_agent_state(self) -> None:
+        try:
+            with open(AGENT_STATE_FILE, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            self.locked_agent_id = payload.get("locked_agent_id")
+            for row in payload.get("agents", []):
+                aid = int(row.get("agent_id", 0))
+                ag = self.get_agent(aid)
+                if ag is None:
+                    continue
+                for key in ("block_index", "level", "range_wins", "wait_5_wins", "pending_block_target", "total_wins", "total_losses", "pending_level"):
+                    if key in row:
+                        setattr(ag, key, int(row[key]))
+                for key in ("waiting_for_5_wins", "pending_in_range"):
+                    if key in row:
+                        setattr(ag, key, bool(row[key]))
+                for key in ("pending_issue", "pending_side", "last_signal"):
+                    if key in row:
+                        setattr(ag, key, str(row[key]))
+                for key in ("signal_history", "prediction_history", "win_loss_history"):
+                    if isinstance(row.get(key), list):
+                        setattr(ag, key, row[key][-200:])
+            print(f"[AGENT_STATE_LOAD] restored {len(payload.get('agents', []))} agents", flush=True)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            print(f"[AGENT_STATE_LOAD_ERROR] {type(exc).__name__}: {exc}", flush=True)
 
         self.last_seen_issue: str = ""
         self.last_sent_signal_issue: str = ""
@@ -493,8 +553,12 @@ class BotState:
     def current_block_number(self) -> int:
         return self.block_index + 1
 
-    def is_real_entry_active(self) -> bool:
-        return self.mode == "REAL" and self.current_block_number() >= self.entry_block
+    def is_real_entry_active(self, agent: Optional[VirtualAgentState] = None) -> bool:
+        if self.mode != "REAL":
+            return False
+        if agent is not None:
+            return agent.block_index + 1 >= self.entry_block
+        return self.current_block_number() >= self.entry_block
 
     def get_agent(self, agent_id: Optional[int]) -> Optional[VirtualAgentState]:
         if agent_id is None:
@@ -592,7 +656,7 @@ class BotState:
             return "S" if s == "B" else "B"
         return s
 
-    def step_amount_for_level(self, lvl: int) -> float:
+    def step_amount_for_level(self, lvl: int, block_index: Optional[int] = None) -> float:
         """
         Range (ဥပမာ 2-4) အတွင်း စထိုးသည့် lvl == level_min (ဥပမာ L2) တွင်
         လက်ရှိ Block ၏ L1 (row[0]) ပမာဏမှ စတင်ပြီး range ထဲ ဆက်တက်ပါက row[1], row[2] သုံးသည်။
@@ -601,7 +665,8 @@ class BotState:
             self.block_steps = _compute_block_steps_from_balance(
                 self.split_working_balance(), self.real_block_count
             )
-        b_idx = max(0, min(len(self.block_steps) - 1, self.block_index))
+        use_block = self.block_index if block_index is None else int(block_index)
+        b_idx = max(0, min(len(self.block_steps) - 1, use_block))
         row = self.block_steps[b_idx]
         rel_step = max(0, int(lvl) - int(self.level_min))
         if rel_step < len(row):
@@ -655,7 +720,7 @@ class BotState:
         bs_seq = ["B" if d >= 5 else "S" for d in seq]
         return seq, bs_seq
 
-    def _predict_single_agent(self, agent_id: int, seq: List[int], bs_seq: List[str], meta_side: str = "B") -> str:
+    def _predict_single_agent(self, agent_id: int, seq: List[int], bs_seq: List[str], meta_side: str) -> str:
         n = len(bs_seq)
         if n == 0:
             return "B" if (agent_id % 2 == 0) else "S"
@@ -673,6 +738,9 @@ class BotState:
 
         _, spec = STRATEGY_DEFS[agent_id - 1]
         kind = spec.get("kind")
+
+        if kind == "meta":
+            return meta_side
 
         raw_pred: str = last_bs
 
@@ -942,25 +1010,24 @@ class BotState:
                 else:
                     raw_pred = "B" if acc >= 0 else "S"
 
-        # Return the strategy's own output without a shared post-processing vote/score.
         return raw_pred
 
     def compute_all_agent_predictions(self, items: List[Dict[str, Any]]) -> Dict[int, str]:
         seq, bs_seq = self._extract_ordered_seq(items)
-        return {
-            aid: self._predict_single_agent(aid, seq, bs_seq)
-            for aid in range(1, TOTAL_AGENTS_COUNT + 1)
-        }
+        preds: Dict[int, str] = {}
+        for aid in range(1, TOTAL_AGENTS_COUNT + 1):
+            preds[aid] = self._predict_single_agent(aid, seq, bs_seq, "B")
+        return preds
 
     def predict_side(self, items: List[Dict[str, Any]]) -> Tuple[str, int, int, int, int]:
         if not isinstance(items, list) or not items:
             return "B", 55, 55, 55, 65
 
         preds = self.compute_all_agent_predictions(items)
-        b_cnt = sum(1 for v in preds.values() if v == "B")
-        side = "B" if b_cnt >= (TOTAL_AGENTS_COUNT / 2.0) else "S"
+        side = preds.get(1, "B")
 
         tot = float(TOTAL_AGENTS_COUNT)
+        b_cnt = sum(1 for v in preds.values() if v == "B")
         maj = max(b_cnt, TOTAL_AGENTS_COUNT - b_cnt)
         wr = int(max(55, min(88, round(50 + (maj / tot) * 35))))
         ctwf = int(max(55, min(90, round((b_cnt / tot) * 100 if side == "B" else ((TOTAL_AGENTS_COUNT - b_cnt) / tot) * 100))))
@@ -1555,63 +1622,51 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
 
 
 def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
-    """Settle every agent independently, including non-bet/out-of-range signals."""
+    max_b_idx = max(0, len(state.block_steps) - 1, state.entry_block - 1)
     for ag in state.agents:
         if not ag.pending_issue or not _issue_matches(ag.pending_issue, latest_issue):
             continue
-
         p_side = ag.pending_side
         p_lvl = ag.pending_level
         p_in_range = ag.pending_in_range
         ag.pending_issue = ""
         won = (p_side == latest_bs)
-        ag.last_signal = f"{p_side}{p_lvl}"
-        ag.prediction_history.append({"issue": latest_issue, "signal": ag.last_signal, "result": latest_bs})
-        if len(ag.prediction_history) > 500:
-            del ag.prediction_history[:-500]
-
+        ag.add_history(ag.win_loss_history, {"issue": latest_issue, "result": latest_bs, "prediction": p_side, "outcome": "WIN" if won else "LOSS", "block": ag.block_index + 1, "level": p_lvl, "recovery": ag.waiting_for_5_wins})
         if won:
             ag.total_wins += 1
-            ag.win_loss_history.append("W")
-            if len(ag.win_loss_history) > 500:
-                del ag.win_loss_history[:-500]
             if ag.waiting_for_5_wins:
-                # After block failure, every win counts, including signals outside range.
-                ag.wait_5_wins += 1
-                ag.level = 1  # signal counter still resets on every win
-                ag.signal_history.append({"issue": latest_issue, "signal": ag.last_signal, "outcome": "W", "phase": "FAILED_BLOCK_WAIT"})
+                ag.wait_5_wins += 1  # cumulative wins; outside-range wins count too
                 if ag.wait_5_wins >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-                    ag.block_index = max(ag.block_index + 1, ag.pending_block_target)
+                    target_b = min(max_b_idx, max(ag.block_index + 1, ag.pending_block_target))
+                    ag.block_index = target_b
                     ag.level = 1
                     ag.range_wins = 0
                     ag.waiting_for_5_wins = False
                     ag.wait_5_wins = 0
                     ag.pending_block_target = 0
             else:
-                ag.signal_history.append({"issue": latest_issue, "signal": ag.last_signal, "outcome": "W", "phase": "ACTIVE"})
-                ag.level = 1  # ordinary win resets signal counter
+                ag.level = 1
                 if p_in_range:
                     ag.range_wins += 1
-                    if ag.range_wins >= REQUIRED_WINS_TO_ADVANCE_OR_RESET and ag.block_index > 0:
+                    if ag.range_wins >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
                         ag.reset_to_b1()
         else:
             ag.total_losses += 1
-            ag.win_loss_history.append("L")
-            if len(ag.win_loss_history) > 500:
-                del ag.win_loss_history[:-500]
-            ag.signal_history.append({"issue": latest_issue, "signal": ag.last_signal, "outcome": "L", "phase": "FAILED_BLOCK_WAIT" if ag.waiting_for_5_wins else "ACTIVE"})
-            # Signal increments on every loss, including while collecting post-failure wins.
-            next_level = p_lvl + 1
-            ag.level = next_level
             if ag.waiting_for_5_wins:
                 continue
-            if next_level > state.level_max:
-                # Crossing the configured range immediately fails this block.
-                ag.level = next_level
+            next_l = p_lvl + 1
+            ag.level = next_l
+            if next_l > state.level_max:
+                # Leaving the configured range fails this block immediately.
+                ag.level = 1
                 ag.range_wins = 0
-                ag.waiting_for_5_wins = True
-                ag.wait_5_wins = 0
-                ag.pending_block_target = ag.block_index + 1
+                if ag.block_index >= max_b_idx:
+                    ag.reset_to_b1()
+                else:
+                    ag.waiting_for_5_wins = True
+                    ag.wait_5_wins = 0
+                    ag.pending_block_target = min(max_b_idx, ag.block_index + 1)
+    state.save_agent_state()
 
 
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
@@ -1626,7 +1681,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
             state.pending_signal = None
             sig_side = str(sig_pending.get("side", "B")).upper()
             sig_lvl = int(sig_pending.get("level", 1))
-            sig_ag_code = str(sig_pending.get("agent_code", "AGGREGATE"))
+            sig_ag_code = str(sig_pending.get("agent_code", "A0001"))
             rev_side = "S" if sig_side == "B" else "B"
             prev_rev_lvl = state.rev_level
             tag = f"{sig_side}{sig_lvl}"
@@ -1746,7 +1801,12 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
 
     sig_lvl = state.current_level
     bet_lvl = state.active_bet_level()
-    blk = state.current_block_number()
+    blk = chosen_agent.block_index + 1 if chosen_agent is not None else state.current_block_number()
+    is_agent_real = state.is_real_entry_active(chosen_agent)
+    if chosen_agent is not None:
+        chosen_agent.last_signal = f"{side}{sig_lvl}"
+        chosen_agent.add_history(chosen_agent.signal_history, {"issue": next_issue, "signal": chosen_agent.last_signal, "block": blk, "level": sig_lvl})
+        chosen_agent.add_history(chosen_agent.prediction_history, {"issue": next_issue, "prediction": side, "block": blk, "level": sig_lvl})
 
     if next_issue != state.last_sent_signal_issue:
         state.last_sent_signal_issue = next_issue
@@ -1779,7 +1839,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
         return
 
-    if not state.can_place_block_bet():
+    if state.mode == "REAL" and chosen_agent.block_index + 1 >= state.entry_block and not state.block_armed_by_loss and state.b0_gate_on:
         return
 
     if state.waiting_for_5_wins:
@@ -1793,8 +1853,13 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         )
         return
 
-    amt = state.step_amount_for_level(bet_lvl)
-    if state.virtual_balance < amt:
+    amt = state.step_amount_for_level(bet_lvl, chosen_agent.block_index)
+    if is_agent_real:
+        if state.real_balance < amt:
+            state.auto_bet_on = False
+            await _send_bet_log(app, f"{E_WARN} REAL balance insufficient. Auto-Bet stopped; no virtual bet was placed.")
+            return
+    elif state.virtual_balance < amt:
         state.auto_bet_on = False
         await _send_bet_log(app, f"{E_WARN} VIRTUAL balance insufficient. Auto-Bet stopped.")
         return
@@ -1802,7 +1867,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if BET_DELAY_SEC > 0:
         await asyncio.sleep(BET_DELAY_SEC)
 
-    if state.is_real_entry_active():
+    if is_agent_real:
         print(f"[WINGO_TRY_BET] next={short_next} side={bet_side} lvl=L{bet_lvl} amt={amt} {ag_code}", flush=True)
         try:
             ok_bet, bet_msg = await asyncio.wait_for(
@@ -2351,6 +2416,33 @@ async def cmd_agents(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text(_format_agents_summary(), reply_markup=_reply_keyboard())
 
 
+async def cmd_agent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_chat:
+        state.chat_ids.add(update.effective_chat.id)
+    if not update.message:
+        return
+    if not context.args:
+        await update.message.reply_text("အသုံးပြုပုံ: /agent 632")
+        return
+    try:
+        aid = int(context.args[0].strip().upper().replace("A", ""))
+    except ValueError:
+        await update.message.reply_text("Agent ID ကို /agent 632 ပုံစံနဲ့ ရိုက်ပါ။")
+        return
+    ag = state.get_agent(aid)
+    if ag is None:
+        await update.message.reply_text(f"Agent ID သည် 1 မှ {TOTAL_AGENTS_COUNT} အတွင်း ဖြစ်ရပါမယ်။")
+        return
+    strategy = STRATEGY_DEFS[aid - 1][0]
+    def tail(rows: List[Dict[str, Any]]) -> str:
+        return "\n".join(str(x) for x in rows[-10:]) if rows else "မရှိသေးပါ"
+    msg = (f"{ag.code} | Strategy: {strategy}\nBlock: B{ag.block_index + 1} | Signal: L{ag.level} | Range Wins: {ag.range_wins}/5\n"
+           f"Recovery: {'YES' if ag.waiting_for_5_wins else 'NO'} | Recovery Wins: {ag.wait_5_wins}/5\n"
+           f"Wins/Losses: {ag.total_wins}/{ag.total_losses} | Win Rate: {ag.win_rate_pct()}%\n"
+           f"Last Signal: {ag.last_signal}\n\nSignals (last 10):\n{tail(ag.signal_history)}\n\nPredictions (last 10):\n{tail(ag.prediction_history)}\n\nWin/Loss (last 10):\n{tail(ag.win_loss_history)}")
+    await update.message.reply_text(msg[:4000])
+
+
 async def cmd_real(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
@@ -2606,13 +2698,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.waiting_for_5_wins = False
         state.signal_win_streak = 0
         state.block_wins_count = 0
-        # Apply the new range to each agent without erasing its independent history.
-        for ag in state.agents:
-            if not ag.waiting_for_5_wins and ag.level > l_max:
-                ag.waiting_for_5_wins = True
-                ag.wait_5_wins = 0
-                ag.range_wins = 0
-                ag.pending_block_target = ag.block_index + 1
+        state.locked_agent_id = None
         _close_submenus()
         await update.message.reply_text(
             f"Range updated: {state.range_label} (Range L{l_min}-L{l_max} | Locked agent reset)",
@@ -2647,10 +2733,6 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             ag.reset_to_b1()
             ag.total_wins = 0
             ag.total_losses = 0
-            ag.signal_history.clear()
-            ag.win_loss_history.clear()
-            ag.prediction_history.clear()
-            ag.last_signal = ""
             ag.pending_issue = ""
         state.locked_agent_id = None
         state.block_index = 0
@@ -2803,6 +2885,7 @@ async def _run_all() -> None:
     tg_app.add_handler(CommandHandler("balance", cmd_balance))
     tg_app.add_handler(CommandHandler("info", cmd_info))
     tg_app.add_handler(CommandHandler("agents", cmd_agents))
+    tg_app.add_handler(CommandHandler("agent", cmd_agent))
     tg_app.add_handler(CommandHandler("real", cmd_real))
     tg_app.add_handler(CommandHandler("virtual", cmd_virtual))
     tg_app.add_handler(CommandHandler("follow", cmd_follow))
