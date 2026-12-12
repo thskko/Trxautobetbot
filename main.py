@@ -1,6 +1,7 @@
 import asyncio
 import math
 import os
+import random
 import re
 import time
 import traceback
@@ -334,15 +335,15 @@ def _fmt_amt(val: Any) -> str:
     return f"{int(round(float(val))):,}"
 
 
-def _compute_block_steps_from_balance(balance: float, num_blocks: int = 3) -> List[List[int]]:
+def _compute_block_steps_from_balance(balance: float, num_blocks: int = 4) -> List[List[int]]:
     """
     Balance ကို Block Martingale (3 blocks: 1:2:4 => sum 7; 4 blocks: 1:2:4:8 => sum 15) နှင့်
     Block တစ်ခုချင်းစီ၏ Level 3 ခု (1:2:4 => sum 7) အလိုက် ပြန်ခွဲထုတ်သည်။
     """
     n_blk = 4 if int(num_blocks) == 4 else 3
     block_weights = [1, 2, 4, 8] if n_blk == 4 else [1, 2, 4]
-    level_sum = sum(LEVEL_3_MULTS)      # 1 + 2 + 4 = 7
-    block_sum = sum(block_weights)     # 7 (3 blocks) or 15 (4 blocks)
+    level_sum = sum(LEVEL_3_MULTS)
+    block_sum = sum(block_weights)
     total_units = block_sum * level_sum
 
     safe_bal = max(0.0, float(balance))
@@ -417,7 +418,7 @@ class BotState:
         self.entry_menu_open: bool = False
 
         self.entry_block: int = DEFAULT_ENTRY_BLOCK
-        self.real_block_count: int = 3
+        self.real_block_count: int = 4
 
         self.virtual_balance: float = 10_000_000.0
         self.real_balance: float = 0.0
@@ -440,7 +441,7 @@ class BotState:
         self.current_level: int = 1
         self.rev_level: int = 1
         self.block_index: int = 0
-        self.block_steps: List[List[int]] = _compute_block_steps_from_balance(10_000_000.0, 3)
+        self.block_steps: List[List[int]] = _compute_block_steps_from_balance(10_000_000.0, 4)
 
         self.waiting_for_5_wins: bool = False
         self.signal_win_streak: int = 0
@@ -454,6 +455,7 @@ class BotState:
             VirtualAgentState(i + 1, STRATEGY_DEFS[i][0]) for i in range(TOTAL_AGENTS_COUNT)
         ]
         self.lead_agent_id: int = META_AGENT_ID
+        self.locked_agent_id: Optional[int] = None
 
         self.last_seen_issue: str = ""
         self.last_sent_signal_issue: str = ""
@@ -499,6 +501,43 @@ class BotState:
         if 0 <= idx < len(self.agents):
             return self.agents[idx]
         return None
+
+    def resolve_entry_locked_agent(
+        self,
+        target_block_idx: Optional[int] = None,
+    ) -> Tuple[Optional[VirtualAgentState], List[VirtualAgentState], str]:
+        """
+        Entry Block (ဥပမာ B6 => block_index = 5) ရောက်လာသော Agent ကို ဖမ်းယူပြီး
+        5 win ပြည့်၍ Block 1 ပြန်ဆင်းသွားပါက lock ဖြုတ်ကာ နောက် agent ကို ထပ်စောင့်သည်။
+        """
+        desired_b = max(0, (self.entry_block - 1) if target_block_idx is None else int(target_block_idx))
+
+        if self.locked_agent_id is not None:
+            cur_ag = self.get_agent(self.locked_agent_id)
+            if cur_ag is None:
+                self.locked_agent_id = None
+            elif (
+                cur_ag.block_index == 0
+                and not cur_ag.waiting_for_5_wins
+                and cur_ag.range_wins == 0
+                and cur_ag.level == 1
+            ):
+                # 5 win ပြည့်ပြီး Block 1 ပြန်ဆင်းသွားပြီ -> ကိုယ်နဲ့ မဆိုင်တော့ဘဲ lock ဖြုတ်သည်
+                self.locked_agent_id = None
+            else:
+                return cur_ag, [cur_ag], "LOCKED"
+
+        candidates = [
+            a for a in self.agents
+            if a.block_index == desired_b and not a.waiting_for_5_wins
+        ]
+        if not candidates:
+            return None, [], "WAITING_ENTRY"
+
+        chosen = random.choice(candidates)
+        self.locked_agent_id = chosen.agent_id
+        reason = "RANDOM_MULTI" if len(candidates) > 1 else "SINGLE_ENTRY"
+        return chosen, candidates, reason
 
     def active_trx_source_info(self) -> Dict[str, Any]:
         return TRX_SIGNAL_SOURCES.get(self.trx_signal_source, TRX_SIGNAL_SOURCES["mistake"])
@@ -1227,6 +1266,12 @@ async def _check_auto_rebalance_10pct(app: Application) -> None:
 def _format_agents_summary() -> str:
     cur_b = state.current_block_number()
     real_active = state.is_real_entry_active()
+    locked_ag = state.get_agent(state.locked_agent_id)
+    lock_txt = (
+        f"Locked Agent: {locked_ag.code} (B{locked_ag.block_index + 1}/L{locked_ag.level}, Wait5:{locked_ag.wait_5_wins}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}, RngW:{locked_ag.range_wins}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET})"
+        if locked_ag is not None
+        else f"Locked Agent: NONE (Waiting Entry B{state.entry_block})"
+    )
     if state.waiting_for_5_wins:
         phase_txt = (
             f"{E_WAIT} Waiting {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins to advance B{cur_b} -> B{state.pending_block_target_after_5_wins + 1}: "
@@ -1250,6 +1295,7 @@ def _format_agents_summary() -> str:
     ]
     return (
         f"{E_ROBOT} {TOTAL_AGENTS_COUNT} Strategy Agents (Blocks: {state.real_block_count} | Entry: B{state.entry_block} | Range {state.range_label})\n"
+        f"{lock_txt}\n"
         f"{phase_txt}\n\n"
         f"{E_INFO} Top 8 by Block/Level:\n" + "\n".join(f" {r}" for r in rows)
     )
@@ -1279,6 +1325,13 @@ def _format_info_text() -> str:
     flip_cfg = "ON" if state.auto_flip_2blocks else "OFF"
     b0_cfg = "ON" if state.b0_gate_on else "OFF"
     active_lvl = state.active_bet_level()
+
+    locked_ag = state.get_agent(state.locked_agent_id)
+    lock_line = (
+        f"{E_PIN} Locked: {locked_ag.code} (B{locked_ag.block_index + 1}/L{locked_ag.level} | W5:{locked_ag.wait_5_wins}/5 | RW:{locked_ag.range_wins}/5)\n"
+        if locked_ag is not None
+        else f"{E_PIN} Locked: NONE (Waiting Entry B{state.entry_block})\n"
+    )
 
     tot_games = state.wins + state.losses
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
@@ -1324,6 +1377,7 @@ def _format_info_text() -> str:
     return (
         f"{E_INFO} INFO (Blocks: {state.real_block_count} | Entry: B{state.entry_block} | Range {state.range_label})\n"
         f"{E_GAME} Game: {game_label} | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str}\n"
+        f"{lock_line}"
         f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | B{cur_b}\n"
         f"{E_TARGET} Bet Mode: {dir_label}\n"
         f"{lost_blk_line}"
@@ -1399,13 +1453,6 @@ async def _apply_win_progression(app: Application, game_tag: str, in_range: bool
                 state.block_armed_by_loss = True
                 state.resume_b1_after_5_wins = False
             flip_msg = _maybe_flip_direction_on_next_block()
-            for ag in state.agents:
-                if ag.waiting_for_5_wins:
-                    ag.block_index = min(max_idx, max(ag.pending_block_target, target_b))
-                    ag.level = 1
-                    ag.range_wins = 0
-                    ag.waiting_for_5_wins = False
-                    ag.wait_5_wins = 0
             new_b = state.current_block_number()
             exec_note = "REAL LIVE" if state.is_real_entry_active() else "VIRTUAL (Silent)"
             await _send_bet_log(
@@ -1447,7 +1494,6 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     if not in_range:
         return
 
-    # Block တစ်ခုအတွင်း Level 3 ခု (L1 -> L2 -> L3) ကို Martingale အလိုက် တက်စေသည်
     max_lvl_in_block = min(state.level_max, len(LEVEL_3_MULTS))
     next_lvl = prev_lvl + 1
     if next_lvl <= max_lvl_in_block:
@@ -1496,12 +1542,6 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     state.waiting_for_5_wins = True
     state.signal_win_streak = 0
     state.pending_block_target_after_5_wins = next_b_idx
-    for ag in state.agents:
-        ag.waiting_for_5_wins = True
-        ag.wait_5_wins = 0
-        ag.pending_block_target = next_b_idx
-        ag.level = 1
-        ag.range_wins = 0
 
     await _send_bet_log(
         app,
@@ -1511,8 +1551,13 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
 
 
 def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
+    """
+    Agent ၁,၀၀၀ တစ်ကောင်ချင်းစီ၏ silent bet ရလဒ်ကို တွက်ချက်သည်:
+    - Range (ဥပမာ 2-4) အတွင်း နိုင်ရင် level = 1 ပြန်ချပြီး range_wins += 1; range_wins >= 5 ဆို Block 1 (B1, L1) ပြန်ဆင်းသည်။
+    - Range အတွင်း ရှုံးပြီး level_max (ဥပမာ 4 -> 5) ကျော်သွားရင် block တစ်ခုရှုံးပြီး waiting_for_5_wins = True ဖြင့် နောက် block တက်ရန် 5 win စောင့်သည်။
+    - waiting_for_5_wins ဖြစ်နေချိန် (range ဘယ်လောက်မှာ နိုင်နေပါစေ) 5 win ပြည့်တာနဲ့ နောက် block တက်ပြီး level = 1 ပြန်စသည်။
+    """
     max_b_idx = max(0, len(state.block_steps) - 1)
-    max_l_in_b = min(state.level_max, len(LEVEL_3_MULTS))
     for ag in state.agents:
         if not ag.pending_issue or not _issue_matches(ag.pending_issue, latest_issue):
             continue
@@ -1527,11 +1572,13 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
             if ag.waiting_for_5_wins:
                 ag.wait_5_wins += 1
                 if ag.wait_5_wins >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-                    ag.block_index = min(max_b_idx, max(ag.block_index + 1, ag.pending_block_target))
+                    target_b = min(max_b_idx, max(ag.block_index + 1, ag.pending_block_target))
+                    ag.block_index = target_b
                     ag.level = 1
                     ag.range_wins = 0
                     ag.waiting_for_5_wins = False
                     ag.wait_5_wins = 0
+                    ag.pending_block_target = 0
             else:
                 ag.level = 1
                 if p_in_range:
@@ -1540,9 +1587,11 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> None:
                         ag.reset_to_b1()
         else:
             ag.total_losses += 1
-            if not ag.waiting_for_5_wins and p_in_range:
+            if ag.waiting_for_5_wins:
+                continue
+            if p_in_range:
                 next_l = p_lvl + 1
-                if next_l > max_l_in_b:
+                if next_l > state.level_max:
                     ag.level = 1
                     ag.range_wins = 0
                     if ag.block_index >= max_b_idx:
@@ -1657,6 +1706,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     next_issue = str(int(latest_issue) + 1) if latest_issue.isdigit() else latest_issue
     short_next = next_issue[-3:]
 
+    # Agent 1000 အားလုံးက silent bet ဖြင့် round တိုင်း update လုပ်သည်
     agent_preds = state.compute_all_agent_predictions(items)
     for ag in state.agents:
         p_side = agent_preds.get(ag.agent_id, "B")
@@ -1666,8 +1716,22 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         ag.pending_level = ag.level
         ag.pending_in_range = in_rng
 
-    side, _, _, _, _ = state.predict_side(items)
-    ag_code = f"A{META_AGENT_ID:04d}"
+    # သတ်မှတ်ထားသော entry_block (ဥပမာ B6 => block_index = 5) ရောက်လာသော agent ကို ဖမ်းယူ/random ရွေးသည်
+    target_b_idx = max(0, state.entry_block - 1)
+    chosen_agent, entry_pool, lock_status = state.resolve_entry_locked_agent(target_block_idx=target_b_idx)
+
+    if chosen_agent is not None:
+        side = agent_preds.get(chosen_agent.agent_id, "B")
+        active_ag_lvl = 1 if chosen_agent.waiting_for_5_wins else chosen_agent.level
+        state.current_level = active_ag_lvl
+        state.rev_level = active_ag_lvl
+        ag_code = (
+            f"{chosen_agent.code}(B{chosen_agent.block_index + 1}/L{active_ag_lvl}|"
+            f"W5:{chosen_agent.wait_5_wins}/5|RW:{chosen_agent.range_wins}/5|{lock_status}:{len(entry_pool)})"
+        )
+    else:
+        side, _, _, _, _ = state.predict_side(items)
+        ag_code = f"WAIT-B{target_b_idx + 1}(0/{TOTAL_AGENTS_COUNT})"
 
     bet_side = state.resolve_bet_side(side)
     side_word = "BIG" if bet_side == "B" else "SMALL"
@@ -1687,13 +1751,26 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         if state.signal_on:
             await _send_signal_channel(
                 app,
-                f"{E_TARGET} {short_next} \u2014 {side_word} (L{sig_lvl}) | B{blk} [Entry:B{state.entry_block}]",
+                f"{E_TARGET} {short_next} \u2014 {side_word} (L{sig_lvl}) | {ag_code} [Entry:B{state.entry_block}]",
             )
 
     if await _check_and_stop_if_target_reached(app, "WINGO 30S"):
         return
 
     if not state.auto_bet_on:
+        return
+
+    # Entry block ရောက်လာသော agent မရှိသေးပါက silent စောင့်သည်
+    if chosen_agent is None:
+        return
+
+    # ဖမ်းထားသော agent က 5 win စောင့်နေချိန် (level 1) မှာ bet မထိုးဘဲ 5 win စောင့်သည်
+    if chosen_agent.waiting_for_5_wins:
+        await _send_bet_log(
+            app,
+            f"{E_WAIT} [WINGO 30S | {state.mode} | {state.bet_direction}] \u2022 {short_next} \u2014 "
+            f"{chosen_agent.code} waiting {chosen_agent.wait_5_wins}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B{chosen_agent.block_index + 2}",
+        )
         return
 
     if not state.can_place_block_bet():
@@ -1705,7 +1782,8 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if bet_lvl < state.level_min or bet_lvl > state.level_max:
         await _send_bet_log(
             app,
-            f"{E_WAIT} [WINGO 30S | {state.mode} | {state.bet_direction}] \u2022 {short_next} \u2014 L{bet_lvl} (Sig:{side}{sig_lvl} -> Bet:{bet_side}{bet_lvl}) | Outside Range {state.range_label}",
+            f"{E_WAIT} [WINGO 30S | {state.mode} | {state.bet_direction}] \u2022 {short_next} \u2014 "
+            f"L{bet_lvl} ({ag_code} Sig:{side}{sig_lvl} -> Bet:{bet_side}{bet_lvl}) | Outside Range {state.range_label}",
         )
         return
 
@@ -1719,7 +1797,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         await asyncio.sleep(BET_DELAY_SEC)
 
     if state.is_real_entry_active():
-        print(f"[WINGO_TRY_BET] next={short_next} side={bet_side} lvl=L{bet_lvl} amt={amt} B{blk}", flush=True)
+        print(f"[WINGO_TRY_BET] next={short_next} side={bet_side} lvl=L{bet_lvl} amt={amt} {ag_code}", flush=True)
         try:
             ok_bet, bet_msg = await asyncio.wait_for(
                 state.client.place_bet(
@@ -1754,7 +1832,8 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             await _send_bet_log(
                 app,
                 f"{E_TARGET} BET [WINGO 30S | REAL | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (L{bet_lvl} | Range {state.range_label})\n"
-                f"{E_MONEY} Amount: {_fmt_amt(amt)} | B{blk} (Entry: B{state.entry_block} | RangeWins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET})",
+                f"{E_PIN} Agent: {ag_code}\n"
+                f"{E_MONEY} Amount: {_fmt_amt(amt)} | BotB{blk} (Entry: B{state.entry_block})",
             )
         else:
             await _send_bet_log(
@@ -1773,11 +1852,12 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             "level": bet_lvl,
             "in_range": True,
         }
-        silent_tag = f"REAL->VIRTUAL-SILENT (B{blk}<B{state.entry_block})" if state.mode == "REAL" else "VIRTUAL"
+        silent_tag = f"REAL->VIRTUAL-SILENT (BotB{blk}<EntryB{state.entry_block})" if state.mode == "REAL" else "VIRTUAL"
         await _send_bet_log(
             app,
-            f"{E_TARGET} BET [WINGO 30S | {silent_tag} | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (Sig:{side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
-            f"{E_MONEY} Amount: {_fmt_amt(amt)} | B{blk} (RangeWins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET})",
+            f"{E_TARGET} BET [WINGO 30S | {silent_tag} | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (L{bet_lvl} | Range {state.range_label})\n"
+            f"{E_PIN} Agent: {ag_code}\n"
+            f"{E_MONEY} Amount: {_fmt_amt(amt)} | BotB{blk}",
         )
 
 
@@ -2187,10 +2267,11 @@ async def _set_entry_block(update: Update, blk_num: int) -> None:
         state.chat_ids.add(update.effective_chat.id)
     _close_submenus()
     state.entry_block = max(1, int(blk_num))
+    state.locked_agent_id = None
     if update.message:
         await update.message.reply_text(
-            f"{E_TARGET} Entry Block set to B{state.entry_block}.\n"
-            f"Below B{state.entry_block}: VIRTUAL (silent). At B{state.entry_block}+: REAL active (when mode=REAL).",
+            f"{E_TARGET} Entry Block set to B{state.entry_block} (Locked agent cleared).\n"
+            f"Waiting for an agent reaching B{state.entry_block} to lock & bet inside Range {state.range_label}.",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2373,7 +2454,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         state.reset_trx_cycle(require_initial_win=True)
     if update.message:
         await update.message.reply_text(
-            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | B{state.current_block_number()} | Blocks:{state.real_block_count} | Entry:B{state.entry_block} | Range {state.range_label}).",
+            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | Blocks:{state.real_block_count} | Entry:B{state.entry_block} | Range {state.range_label}).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2519,9 +2600,10 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.waiting_for_5_wins = False
         state.signal_win_streak = 0
         state.block_wins_count = 0
+        state.locked_agent_id = None
         _close_submenus()
         await update.message.reply_text(
-            f"Range updated: {state.range_label} (Range L{l_min}-L{l_max} | RangeWins reset to 0/5)",
+            f"Range updated: {state.range_label} (Range L{l_min}-L{l_max} | Locked agent reset)",
             reply_markup=_reply_keyboard(),
         )
     elif low == "back":
@@ -2554,6 +2636,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             ag.total_wins = 0
             ag.total_losses = 0
             ag.pending_issue = ""
+        state.locked_agent_id = None
         state.block_index = 0
         state.current_level = 1
         state.rev_level = 1
