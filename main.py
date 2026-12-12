@@ -963,7 +963,6 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
     tgt_btn = "Target: OFF" if state.target_balance is None else f"Target: {state.target_balance:,.0f}"
     split_btn = "Split: ON" if state.split_active else "Split: OFF"
 
-    # Scrollable multi-row layout for clean spacing & easy tapping
     return ReplyKeyboardMarkup(
         [
             [trx_btn, wingo_btn, src_btn],
@@ -2319,7 +2318,7 @@ async def cmd_autobet_off(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(f"{E_STOP} Auto-Bet STOPPED.", reply_markup=_reply_keyboard())
 
 
-async on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
     if update.effective_chat:
