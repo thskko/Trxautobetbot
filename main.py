@@ -64,7 +64,6 @@ if DEFAULT_MODE not in ("REAL", "VIRTUAL"):
 BOT_USERNAME = (os.getenv("BOT_USERNAME", "") or "").strip()
 BOT_PASSWORD = (os.getenv("BOT_PASSWORD", "") or "").strip()
 
-# Telethon Userbot Listener Config (ROCK STAR VIP PARADISE -> Mistake 51 Area / Pioneer Plus V2.0)
 TG_API_ID = int(os.getenv("TG_API_ID", "27943128"))
 TG_API_HASH = os.getenv("TG_API_HASH", "a4dcdb49ffb0a13a30e6060a73205").strip()
 TG_SESSION_STRING = os.getenv(
@@ -113,9 +112,6 @@ DEFAULT_BLOCK_STEPS_3: List[List[int]] = [
 
 TOTAL_AGENTS_COUNT = 1000
 META_AGENT_ID = TOTAL_AGENTS_COUNT
-
-# Sniper triggers when an agent reaches vB6 (0-based index 5 => R:B1).
-# Virtual blocks are uncapped (advance as long as losses occur) and reset upon 5 wins on active REAL/Virtual block.
 SNIPER_TRIGGER_VBLOCK_INDEX = 5  # 0-based index 5 == vB6 -> R:B1 (index 0)
 
 RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
@@ -162,10 +158,6 @@ BASE_29_STRATEGY_NAMES: List[str] = [
 
 
 def _build_unique_1000_strategies() -> List[Tuple[str, Dict[str, Any]]]:
-    """
-    Builds 1,000 strictly unique strategy definitions (A0001..A1000) with zero duplicate
-    parameter signatures or duplicate strategy codes.
-    """
     strategies: List[Tuple[str, Dict[str, Any]]] = []
     seen_signatures: set[Tuple[Any, ...]] = set()
     seen_labels: set[str] = set()
@@ -199,13 +191,13 @@ def _build_unique_1000_strategies() -> List[Tuple[str, Dict[str, Any]]]:
         created = False
         for salt in range(0, 5000):
             fam = families[(agent_num * 7 + salt * 13) % len(families)]
-            w1 = 2 + ((agent_num * 3 + salt * 5) % 48)        # 2..49
-            w2 = 4 + ((agent_num * 11 + salt * 7) % 62)       # 4..65
-            k_len = 2 + ((agent_num * 5 + salt * 3) % 6)      # 2..7
-            thr_pct = 51 + ((agent_num * 5 + salt * 9) % 36)  # 51..86
+            w1 = 2 + ((agent_num * 3 + salt * 5) % 48)
+            w2 = 4 + ((agent_num * 11 + salt * 7) % 62)
+            k_len = 2 + ((agent_num * 5 + salt * 3) % 6)
+            thr_pct = 51 + ((agent_num * 5 + salt * 9) % 36)
             decay = round(0.45 + (((agent_num * 13 + salt * 17) % 53) * 0.01), 2)
             tie_mode = (agent_num * 3 + salt * 7) % 6
-            mod_div = 2 + ((agent_num * 2 + salt) % 9)        # 2..10
+            mod_div = 2 + ((agent_num * 2 + salt) % 9)
 
             sig = (fam, w1, w2, k_len, thr_pct, decay, tie_mode, mod_div)
             if sig in seen_signatures:
@@ -340,7 +332,7 @@ def _compute_block_steps_from_balance(balance: float, num_blocks: int = 4) -> Li
     default_rows = DEFAULT_BLOCK_STEPS_3 if n_blk == 3 else DEFAULT_BLOCK_STEPS_4
     block_weights = [1, 2, 4] if n_blk == 3 else [1, 2, 4, 8]
     step_mults = [1, 2, 4]
-    total_div = sum(block_weights) * sum(step_mults)  # 49 for 3 blocks, 105 for 4 blocks
+    total_div = sum(block_weights) * sum(step_mults)
     min_bal = total_div * 100
 
     if balance < min_bal:
@@ -361,7 +353,7 @@ class VirtualAgentState:
         self.agent_id: int = agent_id
         self.code: str = f"A{agent_id:04d}"
         self.name: str = name
-        self.block_index: int = 0  # 0 => vB1, 5 => vB6, 6 => vB7, uncapped on losses
+        self.block_index: int = 0  # 0 => vB1, 5 => vB6, uncapped on losses
         self.level: int = 1
         self.wins_in_block: int = 0
         self.waiting_for_5_wins: bool = False
@@ -395,8 +387,8 @@ class BotState:
         self.client = SixLotteryClient()
         self.poll_lock = asyncio.Lock()
 
-        self.active_game: str = DEFAULT_ACTIVE_GAME  # "WINGO" or "TRX"
-        self.trx_signal_source: str = DEFAULT_TRX_SOURCE  # "mistake" or "pioneer"
+        self.active_game: str = DEFAULT_ACTIVE_GAME
+        self.trx_signal_source: str = DEFAULT_TRX_SOURCE
         self.signal_on: bool = True
         self.auto_bet_on: bool = AUTO_START_BET
         self.mode: str = DEFAULT_MODE
@@ -406,7 +398,6 @@ class BotState:
         self.mode_menu_open: bool = False
         self.range_menu_open: bool = False
 
-        # REAL block count toggle: 3 or 4 blocks
         self.real_block_count: int = 4
 
         self.virtual_balance: float = 10_000_000.0
@@ -439,7 +430,6 @@ class BotState:
         self.flip_direction_on_next_block: bool = False
         self.block_wins_count: int = 0
 
-        # Sniper / 1000-Agent state for WINGO REAL mode (triggers at vB6 -> R:B1)
         self.agents: List[VirtualAgentState] = [
             VirtualAgentState(i + 1, STRATEGY_DEFS[i][0]) for i in range(TOTAL_AGENTS_COUNT)
         ]
@@ -454,7 +444,6 @@ class BotState:
         self.pending_bet: Optional[Dict[str, Any]] = None
         self.pending_signal: Optional[Dict[str, Any]] = None
 
-        # TRX external signal state
         self.trx_win_queue: asyncio.Queue[float] = asyncio.Queue()
         self.trx_loss_queue: asyncio.Queue[float] = asyncio.Queue()
         self.trx_signal_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
@@ -500,6 +489,8 @@ class BotState:
         self.block_wins_count = 0
         self.waiting_for_5_wins = False
         self.signal_win_streak = 0
+        self.pending_block_target_after_5_wins = 0
+        self.resume_b1_after_5_wins = False
         self.consecutive_lost_blocks = 0
         self.flip_direction_on_next_block = False
 
@@ -781,7 +772,6 @@ class BotState:
                 p = w.count("B") / max(1, len(w))
                 ent = -(p * math.log2(p) + (1 - p) * math.log2(1 - p)) if 0 < p < 1 else 0.0
                 return last_bs if ent < 0.72 else opp_bs
-            # bid == 29
             w = [1.0 if x == "B" else -1.0 for x in bs_seq[-20:]]
             mean = sum(w) / max(1, len(w))
             var = sum((x - mean) ** 2 for x in w) / max(1, len(w))
@@ -889,7 +879,6 @@ class BotState:
             p = win_slice.count("B") / max(1, len(win_slice))
             ent = -(p * math.log2(p) + (1 - p) * math.log2(1 - p)) if 0 < p < 1 else 0.0
             return last_bs if ent < thr else opp_bs
-        # es_reservoir
         acc = 0.0
         for i, d in enumerate(seq[-w1:]):
             acc = math.tanh(decay * acc + ((d - 4.5) / 4.5) * (0.75 + 0.05 * ((i + k_len) % 6)))
@@ -1199,7 +1188,7 @@ def _format_agents_summary() -> str:
         for a in top_agents
     ]
     return (
-        f"{E_ROBOT} {TOTAL_AGENTS_COUNT} Unique Strategy Agents (Uncapped Virtual vB1+ | Sniper@vB6->R:B1 | REAL Blocks: {state.real_block_count})\n"
+        f"{E_ROBOT} {TOTAL_AGENTS_COUNT} Unique Strategy Agents (5W on vB & R:B advance | Sniper@vB6->R:B1 | REAL Blocks: {state.real_block_count})\n"
         f"{sniper_txt}\n"
         f"{E_PIN} vB6+ Agents: {vb6_line}\n\n"
         f"{E_INFO} Top 8 by Virtual Block/Level:\n" + "\n".join(f" {r}" for r in rows)
@@ -1233,7 +1222,10 @@ def _format_info_text() -> str:
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
 
     if state.waiting_for_5_wins:
-        status_line = f"{E_WAIT} Wait {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins: {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} -> Next B{state.pending_block_target_after_5_wins + 1}\n"
+        status_line = (
+            f"{E_WAIT} Wait {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins before R:B{state.pending_block_target_after_5_wins + 1}: "
+            f"{state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
+        )
     elif state.mode == "REAL" and state.b0_gate_on and not state.block_armed_by_loss:
         status_line = f"{E_WAIT} B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)\n"
     elif state.active_game == "WINGO" and state.mode == "REAL" and not state.sniper_active:
@@ -1264,7 +1256,7 @@ def _format_info_text() -> str:
         block_lines.append(f"{E_BRICK} B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}{mark}")
 
     return (
-        f"{E_INFO} INFO ({TOTAL_AGENTS_COUNT} Agents vB1+ | Sniper@vB6->R:B1 | REAL {state.real_block_count} Blocks)\n"
+        f"{E_INFO} INFO ({TOTAL_AGENTS_COUNT} Agents 5W-Gate | Sniper@vB6->R:B1 | REAL {state.real_block_count} Blocks)\n"
         f"{E_GAME} Game: {game_label} | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str}\n"
         f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | R:B{state.block_index + 1}\n"
         f"{E_TARGET} Bet Mode: {dir_label}\n"
@@ -1348,12 +1340,14 @@ async def _apply_win_progression(app: Application, game_tag: str, allow_5w_advan
             vb_note = f" / vB{ag.block_index + 1}" if (state.sniper_active and ag) else ""
             await _send_bet_log(
                 app,
-                f"{E_WIN} [{game_tag}] {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} Wins reached! Advancing to R:B{state.block_index + 1}{vb_note} (5W reset to 0/5, Range {state.range_label}){flip_msg}.",
+                f"{E_WIN} [{game_tag}] {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} Wins completed! "
+                f"Starting R:B{state.block_index + 1}{vb_note} (L1, 5W reset to 0/5, Range {state.range_label}){flip_msg}.",
             )
         else:
             await _send_bet_log(
                 app,
-                f"{E_WAIT} [{game_tag}] {state.bet_direction} Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for R:B{state.pending_block_target_after_5_wins + 1}).",
+                f"{E_WAIT} [{game_tag}] {state.bet_direction} Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} "
+                f"(Waiting {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins before R:B{state.pending_block_target_after_5_wins + 1}).",
             )
 
 
@@ -1361,7 +1355,6 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     if prev_lvl < state.level_max:
         return
 
-    # Crucial fix: outside-range rounds must NEVER reset block_wins_count or advance real block progression
     if not in_range:
         return
 
@@ -1414,20 +1407,18 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         )
         return
 
+    # Matched rule: when a block is lost, wait for 5 wins before advancing to the next block
     next_r_idx = min(max_r_idx, state.block_index + 1)
-    state.block_index = next_r_idx
     state.current_level = 1
     state.rev_level = 1
     state.block_wins_count = 0
-    state.waiting_for_5_wins = False
+    state.waiting_for_5_wins = True
     state.signal_win_streak = 0
-    _sync_sniper_agent_vb_to_real_block()
-    ag = state.get_agent(state.sniper_agent_id)
-    vb_txt = f" / vB{ag.block_index + 1}" if (state.sniper_active and ag) else ""
+    state.pending_block_target_after_5_wins = next_r_idx
     await _send_bet_log(
         app,
-        f"{E_WARN} [{game_tag}] Range {state.range_label} max (L{state.level_max}) lost!{flip_note} "
-        f"Advancing directly to R:B{state.block_index + 1}{vb_txt} (L1) | 5 wins here will reset & wait for next vB6 Agent.",
+        f"{E_WARN} [{game_tag}] R:B{state.block_index + 1} (up to L{state.level_max}) lost!{flip_note} "
+        f"Waiting {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} wins (0/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}) before advancing to R:B{next_r_idx + 1} (L1).",
     )
 
 
@@ -1499,12 +1490,10 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[
                     next_vb = prev_vb + 1
                     ag.wins_in_block = 0
                     ag.level = 1
-                    ag.block_index = next_vb
-                    ag.waiting_for_5_wins = False
+                    ag.wins_in_block = 0
+                    ag.waiting_for_5_wins = True
                     ag.win_streak_wait = 0
                     ag.pending_block_target = next_vb
-                    if next_vb == SNIPER_TRIGGER_VBLOCK_INDEX and prev_vb < SNIPER_TRIGGER_VBLOCK_INDEX:
-                        newly_at_vb6.append(ag)
                 else:
                     ag.level = max(state.level_min, next_l)
 
@@ -1552,7 +1541,7 @@ async def _sync_sniper_with_virtual_agents(
         state.reset_sniper_cycle(reset_sniper_agent_to_vb1=False)
         return
 
-    if ag.block_index < SNIPER_TRIGGER_VBLOCK_INDEX:
+    if ag.block_index < SNIPER_TRIGGER_VBLOCK_INDEX and not ag.waiting_for_5_wins:
         state.reset_sniper_cycle(reset_sniper_agent_to_vb1=False)
         await _send_bet_log(
             app,
@@ -1560,13 +1549,12 @@ async def _sync_sniper_with_virtual_agents(
         )
         return
 
-    mapped_r_idx = min(state.max_real_block_index(), ag.block_index - SNIPER_TRIGGER_VBLOCK_INDEX)
-    if mapped_r_idx > state.block_index:
+    mapped_r_idx = min(state.max_real_block_index(), max(0, ag.block_index - SNIPER_TRIGGER_VBLOCK_INDEX))
+    if mapped_r_idx > state.block_index and not state.waiting_for_5_wins:
         state.block_index = mapped_r_idx
         state.current_level = 1
         state.rev_level = 1
         state.block_wins_count = 0
-        state.waiting_for_5_wins = False
         state.signal_win_streak = 0
         state.sniper_last_vb_idx = ag.block_index
         await _send_bet_log(
@@ -2255,7 +2243,7 @@ async def _toggle_real_block_count(update: Update, target_blocks: Optional[int] 
     if update.message:
         await update.message.reply_text(
             f"{E_BRICK} REAL Block Split set to {state.real_block_count} Blocks ({div_note}).\n"
-            f"Virtual Agents run uncapped vB1+ (Sniper triggers at vB6 -> R:B1).",
+            f"Virtual Agents & REAL wait 5 wins before advancing block (Sniper triggers at vB6 -> R:B1).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2266,7 +2254,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _close_submenus()
     if update.message:
         await update.message.reply_text(
-            f"{E_ROBOT} Bot Ready (WINGO {TOTAL_AGENTS_COUNT} Agents vB1+ / Sniper@vB6->R:B1 / TRX Direct Bet).",
+            f"{E_ROBOT} Bot Ready (WINGO {TOTAL_AGENTS_COUNT} Agents 5W-Gate | Sniper@vB6->R:B1 | TRX Direct Bet).",
             reply_markup=_reply_keyboard(),
         )
 
