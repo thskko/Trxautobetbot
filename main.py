@@ -322,35 +322,25 @@ def _is_trx_waiting_message(text: str) -> bool:
     return "waiting for best signals" in text.lower()
 
 
-def _format_step_num(val: float) -> Any:
-    if abs(val - round(val)) < 1e-9:
-        return int(round(val))
-    return round(val, 2)
-
-
 def _fmt_amt(val: Any) -> str:
-    if isinstance(val, int):
-        return f"{val:,}"
-    fval = float(val)
-    if abs(fval - round(fval)) < 1e-9:
-        return f"{int(round(fval)):,}"
-    return f"{fval:,.2f}"
+    return f"{int(round(float(val))):,}"
 
 
-def _compute_block_steps_from_balance(balance: float, num_blocks: int = 3) -> List[List[Any]]:
+def _compute_block_steps_from_balance(balance: float, num_blocks: int = 3) -> List[List[int]]:
     n_blk = 4 if int(num_blocks) == 4 else 3
+    divisor = 15 if n_blk == 4 else 7
     safe_bal = max(0.0, float(balance))
 
-    if n_blk == 3:
-        # 1:2:4 -> divisor = 7 (X, 2X, 4X)
-        x = (safe_bal / 7.0) if safe_bal > 0 else 1.0
-        row = [_format_step_num(x * m) for m in (1, 2, 4)]
-        return [row]
+    raw_x = safe_bal / float(divisor)
+    if safe_bal >= divisor * 100:
+        x = max(100, int(raw_x // 100) * 100)
+    elif safe_bal >= divisor:
+        x = max(1, int(raw_x))
+    else:
+        x = 1
 
-    # 1:2:4:8 -> divisor = 15 (X, 2X, 4X, 8X)
-    x = (safe_bal / 15.0) if safe_bal > 0 else 1.0
-    row = [_format_step_num(x * m) for m in (1, 2, 4, 8)]
-    return [row]
+    mults = (1, 2, 4, 8) if n_blk == 4 else (1, 2, 4)
+    return [[int(x * m) for m in mults]]
 
 
 class VirtualAgentState:
@@ -428,7 +418,7 @@ class BotState:
         self.current_level: int = 1
         self.rev_level: int = 1
         self.block_index: int = 0
-        self.block_steps: List[List[Any]] = [row[:] for row in DEFAULT_BLOCK_STEPS_3]
+        self.block_steps: List[List[int]] = _compute_block_steps_from_balance(10_000_000.0, 3)
 
         self.waiting_for_5_wins: bool = False
         self.signal_win_streak: int = 0
@@ -956,7 +946,7 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
     trx_btn = "TRX [Active]" if state.active_game == "TRX" else "TRX"
     wingo_btn = "WINGO [Active]" if state.active_game == "WINGO" else "WINGO"
     src_btn = f"SigSrc: {state.active_trx_source_info()['short']}"
-    blk_cnt_btn = f"Blocks: {state.real_block_count}"
+    blk_cnt_btn = "Blocks: 3/4"
     entry_btn = f"Entry: B{state.entry_block}"
     dir_btn = f"Sig: {state.bet_direction}"
     flip_btn = "Flip2B: ON" if state.auto_flip_2blocks else "Flip2B: OFF"
@@ -1053,14 +1043,14 @@ async def _check_and_stop_if_target_reached(app: Application, game_tag: str = ""
     return False
 
 
-def _format_step_rows_lines(bal: float, steps_rows: List[List[Any]], num_blocks: int) -> List[str]:
+def _format_step_rows_lines(bal: float, steps_rows: List[List[int]], num_blocks: int) -> List[str]:
     div_val = 15 if int(num_blocks) == 4 else 7
     ratio_lbl = "1:2:4:8" if int(num_blocks) == 4 else "1:2:4"
     lines: List[str] = []
     for row in steps_rows:
         for idx, amt in enumerate(row):
             lines.append(f"အဆင့် {idx + 1}: {_fmt_amt(amt)}")
-    total_sum = sum(float(x) for row in steps_rows for x in row)
+    total_sum = sum(int(x) for row in steps_rows for x in row)
     lines.append(f"စုစုပေါင်း: {_fmt_amt(total_sum)} ({ratio_lbl} {div_val} | Bal: {bal:,.2f})")
     return lines
 
@@ -1186,6 +1176,8 @@ async def _perform_rebalance(reset_block: bool = True) -> Tuple[bool, str]:
 async def _check_auto_rebalance_10pct(app: Application) -> None:
     if state.waiting_for_5_wins:
         return
+    if state.mode == "REAL":
+        await _fetch_real_balance_cached(force=True)
     bal = state.split_working_balance()
     if state.last_rebalance_balance <= 0:
         state.last_rebalance_balance = bal
@@ -2434,10 +2426,11 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"Select or type Entry Block (Current: B{state.entry_block}):",
             reply_markup=_reply_keyboard(),
         )
-    elif low.startswith("blocks") or low.startswith("block") or low in ("3 blocks", "4 blocks", "blocks 3", "blocks 4"):
-        digits_in_msg = re.findall(r"\d+", low)
-        if digits_in_msg and digits_in_msg[-1] in ("3", "4"):
-            await _set_block_count(update, int(digits_in_msg[-1]))
+    elif low.startswith("blocks") or low.startswith("block") or low in ("3 blocks", "4 blocks", "blocks 3", "blocks 4", "blocks: 3", "blocks: 4"):
+        if low.endswith(": 3") or low.endswith(" 3") or low.startswith("3 "):
+            await _set_block_count(update, 3)
+        elif low.endswith(": 4") or low.endswith(" 4") or low.startswith("4 "):
+            await _set_block_count(update, 4)
         else:
             await _set_block_count(update, None)
     elif re.fullmatch(r"b\d+", low):
