@@ -422,7 +422,7 @@ class BotState:
         self.level_max: int = 4
         self.current_level: int = 1
         self.rev_level: int = 1
-        self.block_index: int = 0  # Unified block index (0 => B1, 5 => B6)
+        self.block_index: int = 0
         self.block_steps: List[List[int]] = [row[:] for row in DEFAULT_BLOCK_STEPS_4]
 
         self.waiting_for_5_wins: bool = False
@@ -431,7 +431,7 @@ class BotState:
         self.resume_b1_after_5_wins: bool = False
         self.consecutive_lost_blocks: int = 0
         self.flip_direction_on_next_block: bool = False
-        self.block_wins_count: int = 0  # Wins inside active range (e.g. 2-4)
+        self.block_wins_count: int = 0
 
         self.agents: List[VirtualAgentState] = [
             VirtualAgentState(i + 1, STRATEGY_DEFS[i][0]) for i in range(TOTAL_AGENTS_COUNT)
@@ -955,17 +955,21 @@ def _reply_keyboard() -> ReplyKeyboardMarkup:
     trx_btn = "TRX [Active]" if state.active_game == "TRX" else "TRX"
     wingo_btn = "WINGO [Active]" if state.active_game == "WINGO" else "WINGO"
     src_btn = f"SigSrc: {state.active_trx_source_info()['short']}"
+    blk_cnt_btn = f"Blocks: {state.real_block_count}"
     entry_btn = f"Entry: B{state.entry_block}"
     dir_btn = f"Sig: {state.bet_direction}"
     flip_btn = "Flip2B: ON" if state.auto_flip_2blocks else "Flip2B: OFF"
     b0_btn = "B0: ON" if state.b0_gate_on else "B0: OFF"
     tgt_btn = "Target: OFF" if state.target_balance is None else f"Target: {state.target_balance:,.0f}"
     split_btn = "Split: ON" if state.split_active else "Split: OFF"
+
+    # Scrollable multi-row layout for clean spacing & easy tapping
     return ReplyKeyboardMarkup(
         [
-            [trx_btn, wingo_btn, src_btn, entry_btn, "Agents", "Info"],
+            [trx_btn, wingo_btn, src_btn],
+            [blk_cnt_btn, entry_btn, "Range", "Agents", "Info"],
             ["Start", "Stop", "Mode"],
-            ["Range", dir_btn, flip_btn, b0_btn, tgt_btn],
+            [dir_btn, flip_btn, b0_btn, tgt_btn],
             ["Login", "Balance", "Rebalance", split_btn, "Reset"],
         ],
         resize_keyboard=True,
@@ -1047,12 +1051,41 @@ async def _check_and_stop_if_target_reached(app: Application, game_tag: str = ""
 def _apply_rebalance_for_balance(bal: float) -> str:
     state.block_steps = _compute_block_steps_from_balance(bal, state.real_block_count)
     state.last_rebalance_balance = bal
-    lines = [f"Bal: {bal:,.2f} (10% Next: {bal * 1.10:,.2f} | Entry: B{state.entry_block})"]
+    lines = [f"Bal: {bal:,.2f} (10% Next: {bal * 1.10:,.2f} | Blocks: {state.real_block_count} | Entry: B{state.entry_block})"]
     if state.split_active and state.reserved_balance > 0:
         lines.append(f"Reserved (50%): {state.reserved_balance:,.2f}")
     for idx, row in enumerate(state.block_steps):
         lines.append(f"B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}")
     return "\n".join(lines)
+
+
+async def _set_block_count(update: Update, count: Optional[int] = None) -> None:
+    if update.effective_chat:
+        state.chat_ids.add(update.effective_chat.id)
+    _close_submenus()
+
+    if count in (3, 4):
+        state.real_block_count = count
+    else:
+        state.real_block_count = 3 if state.real_block_count == 4 else 4
+
+    bal = state.split_working_balance()
+    state.block_steps = _compute_block_steps_from_balance(bal, state.real_block_count)
+    if state.block_index >= len(state.block_steps):
+        state.block_index = 0
+        state.current_level = 1
+        state.rev_level = 1
+        state.block_wins_count = 0
+
+    rows_txt = "\n".join(
+        f"B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}"
+        for idx, row in enumerate(state.block_steps)
+    )
+    if update.message:
+        await update.message.reply_text(
+            f"{E_BRICK} Blocks set to {state.real_block_count} ({state.mode} | Bal: {bal:,.2f}):\n{rows_txt}",
+            reply_markup=_reply_keyboard(),
+        )
 
 
 async def _toggle_split_50_50(enable: Optional[bool] = None) -> Tuple[bool, str]:
@@ -1175,7 +1208,7 @@ def _format_agents_summary() -> str:
         for a in top_agents
     ]
     return (
-        f"{E_ROBOT} {TOTAL_AGENTS_COUNT} Strategy Agents (Unified B1..Bn | Entry: B{state.entry_block} | Range {state.range_label})\n"
+        f"{E_ROBOT} {TOTAL_AGENTS_COUNT} Strategy Agents (Unified B1..Bn | Blocks: {state.real_block_count} | Entry: B{state.entry_block} | Range {state.range_label})\n"
         f"{phase_txt}\n\n"
         f"{E_INFO} Top 8 by Block/Level:\n" + "\n".join(f" {r}" for r in rows)
     )
@@ -1197,7 +1230,7 @@ def _format_info_text() -> str:
         arm_str = "Armed" if state.trx_armed_by_win else "Wait-1st-WIN"
         game_label = f"TRX Direct Bet ({src_info['short']} #{src_info['topic_id']} | {trx_listener_str} | {arm_str})"
     else:
-        game_label = f"WINGO 30S (Unified B{cur_b} | Entry:B{state.entry_block} | Range:{state.range_label})"
+        game_label = f"WINGO 30S (Unified B{cur_b} | Blocks:{state.real_block_count} | Entry:B{state.entry_block} | Range:{state.range_label})"
 
     bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_balance is None else f"{state.target_balance:,.2f}"
@@ -1218,7 +1251,7 @@ def _format_info_text() -> str:
         status_line = f"{E_WAIT} B0 (Wait loss -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)\n"
     else:
         status_line = (
-            f"{E_PIN} Block: B{cur_b} (Entry: B{state.entry_block}) | "
+            f"{E_PIN} Block: B{cur_b} (Blocks: {state.real_block_count} | Entry: B{state.entry_block}) | "
             f"Range({state.range_label}) Wins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
         )
 
@@ -1243,7 +1276,7 @@ def _format_info_text() -> str:
         block_lines.append(f"{E_BRICK} B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}{mark}")
 
     return (
-        f"{E_INFO} INFO (Unified Block B1..Bn | Entry: B{state.entry_block} | Range {state.range_label})\n"
+        f"{E_INFO} INFO (Unified Block B1..Bn | Blocks: {state.real_block_count} | Entry: B{state.entry_block} | Range {state.range_label})\n"
         f"{E_GAME} Game: {game_label} | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str}\n"
         f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | B{cur_b}\n"
         f"{E_TARGET} Bet Mode: {dir_label}\n"
@@ -1303,7 +1336,6 @@ def _enter_block_1_after_5_range_wins(app: Application, game_tag: str) -> None:
 
 
 async def _apply_win_progression(app: Application, game_tag: str, in_range: bool) -> None:
-    # 1) When waiting for 5 wins after a block loss: count wins at ANY level until 5 wins are reached
     if state.waiting_for_5_wins:
         state.signal_win_streak += 1
         if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
@@ -1341,7 +1373,6 @@ async def _apply_win_progression(app: Application, game_tag: str, in_range: bool
             )
         return
 
-    # 2) Normal active state: wins ONLY count inside selected range (e.g. 2-4)
     if not in_range:
         return
 
@@ -1368,14 +1399,12 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     if not in_range:
         return
 
-    # Loss inside active range advances level; reaching level_max + 1 (e.g. L5 for Range 2-4) means block lost
     next_lvl = prev_lvl + 1
     if next_lvl <= state.level_max:
         state.current_level = next_lvl
         state.rev_level = next_lvl
         return
 
-    # Full block lost (reached L5 when range max is L4)
     state.current_level = 1
     state.rev_level = 1
     state.block_wins_count = 0
@@ -1622,7 +1651,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
     if BET_DELAY_SEC > 0:
         await asyncio.sleep(BET_DELAY_SEC)
 
-    # Entry Block rule: below entry_block (e.g. B1..B5 when Entry is B6), stay VIRTUAL/silent
     if state.is_real_entry_active():
         print(f"[WINGO_TRY_BET] next={short_next} side={bet_side} lvl=L{bet_lvl} amt={amt} B{blk}", flush=True)
         try:
@@ -1667,7 +1695,6 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
                 f"{E_WARN} BET FAILED [WINGO 30S | REAL | {state.bet_direction}] \u2022 {short_next} (L{bet_lvl}) | Error: {bet_msg}",
             )
     else:
-        # Virtual / silent tracking mode (either VIRTUAL mode or REAL mode below entry_block)
         state.virtual_balance = round(state.virtual_balance - amt, 2)
         state.pending_bet = {
             "issue": next_issue,
@@ -2080,6 +2107,14 @@ async def cmd_trxsrc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await _set_trx_signal_source(update, next_key)
 
 
+async def cmd_blocks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    arg = (context.args[0] if context.args else "").strip()
+    if arg in ("3", "4"):
+        await _set_block_count(update, int(arg))
+    else:
+        await _set_block_count(update, None)
+
+
 async def _set_entry_block(update: Update, blk_num: int) -> None:
     if update.effective_chat:
         state.chat_ids.add(update.effective_chat.id)
@@ -2099,7 +2134,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _close_submenus()
     if update.message:
         await update.message.reply_text(
-            f"{E_ROBOT} Bot Ready (Unified Block B1..Bn | Entry: B{state.entry_block} | Range {state.range_label}).",
+            f"{E_ROBOT} Bot Ready (Unified Block B1..Bn | Blocks: {state.real_block_count} | Entry: B{state.entry_block} | Range {state.range_label}).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2271,7 +2306,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         state.reset_trx_cycle(require_initial_win=True)
     if update.message:
         await update.message.reply_text(
-            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | B{state.current_block_number()} | Entry:B{state.entry_block} | Range {state.range_label}).",
+            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | B{state.current_block_number()} | Blocks:{state.real_block_count} | Entry:B{state.entry_block} | Range {state.range_label}).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2284,7 +2319,7 @@ async def cmd_autobet_off(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(f"{E_STOP} Auto-Bet STOPPED.", reply_markup=_reply_keyboard())
 
 
-async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.text:
         return
     if update.effective_chat:
@@ -2378,6 +2413,13 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"Select or type Entry Block (Current: B{state.entry_block}):",
             reply_markup=_reply_keyboard(),
         )
+    elif low.startswith("block") or low in ("3 blocks", "4 blocks", "blocks 3", "blocks 4"):
+        if "3" in low:
+            await _set_block_count(update, 3)
+        elif "4" in low:
+            await _set_block_count(update, 4)
+        else:
+            await _set_block_count(update, None)
     elif re.fullmatch(r"b\d+", low):
         await _set_entry_block(update, int(low[1:]))
     elif low == "agents":
@@ -2474,7 +2516,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif low.startswith("wingo"):
         state.active_game = "WINGO"
-        await update.message.reply_text(f"Active game: WINGO 30S (Unified B1..Bn | Entry: B{state.entry_block} | TRX paused)", reply_markup=_reply_keyboard())
+        await update.message.reply_text(f"Active game: WINGO 30S (Unified B1..Bn | Blocks: {state.real_block_count} | Entry: B{state.entry_block} | TRX paused)", reply_markup=_reply_keyboard())
     elif low.startswith("trx"):
         state.active_game = "TRX"
         conn_note = "Connected" if state.telethon_connected else "Connecting..."
@@ -2600,6 +2642,7 @@ async def _run_all() -> None:
     tg_app.add_handler(CommandHandler("follow", cmd_follow))
     tg_app.add_handler(CommandHandler("reverse", cmd_reverse))
     tg_app.add_handler(CommandHandler("trxsrc", cmd_trxsrc))
+    tg_app.add_handler(CommandHandler("blocks", cmd_blocks))
     tg_app.add_handler(CommandHandler("on", cmd_autobet_on))
     tg_app.add_handler(CommandHandler("off", cmd_autobet_off))
     tg_app.add_handler(CallbackQueryHandler(on_callback))
