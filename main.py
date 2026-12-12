@@ -99,15 +99,10 @@ TRX_SIGNAL_RE = re.compile(
 TRX_WIN_RE = re.compile(r"\bwin\b", re.IGNORECASE)
 
 DEFAULT_BLOCK_STEPS_4: List[List[int]] = [
-    [100, 200, 400],
-    [200, 400, 800],
-    [400, 800, 1600],
-    [800, 1600, 3200],
+    [2000, 4000, 8000, 16000],
 ]
 DEFAULT_BLOCK_STEPS_3: List[List[int]] = [
-    [100, 200, 400],
-    [200, 400, 800],
-    [400, 800, 1600],
+    [5000, 10000, 20000],
 ]
 
 TOTAL_AGENTS_COUNT = 1000
@@ -327,25 +322,35 @@ def _is_trx_waiting_message(text: str) -> bool:
     return "waiting for best signals" in text.lower()
 
 
-def _compute_block_steps_from_balance(balance: float, num_blocks: int = 4) -> List[List[int]]:
-    n_blk = 3 if int(num_blocks) == 3 else 4
-    default_rows = DEFAULT_BLOCK_STEPS_3 if n_blk == 3 else DEFAULT_BLOCK_STEPS_4
-    block_weights = [1, 2, 4] if n_blk == 3 else [1, 2, 4, 8]
-    step_mults = [1, 2, 4]
-    total_div = sum(block_weights) * sum(step_mults)
-    min_bal = total_div * 100
+def _format_step_num(val: float) -> Any:
+    if abs(val - round(val)) < 1e-9:
+        return int(round(val))
+    return round(val, 2)
 
-    if balance < min_bal:
-        return [row[:] for row in default_rows]
 
-    k = max(1, int(balance // min_bal))
-    base_x = k * 100
-    result: List[List[int]] = []
-    for bw in block_weights:
-        block_x = base_x * bw
-        row = [int(block_x * m) for m in step_mults]
-        result.append(row)
-    return result
+def _fmt_amt(val: Any) -> str:
+    if isinstance(val, int):
+        return f"{val:,}"
+    fval = float(val)
+    if abs(fval - round(fval)) < 1e-9:
+        return f"{int(round(fval)):,}"
+    return f"{fval:,.2f}"
+
+
+def _compute_block_steps_from_balance(balance: float, num_blocks: int = 3) -> List[List[Any]]:
+    n_blk = 4 if int(num_blocks) == 4 else 3
+    safe_bal = max(0.0, float(balance))
+
+    if n_blk == 3:
+        # 1:2:4 -> divisor = 7 (X, 2X, 4X)
+        x = (safe_bal / 7.0) if safe_bal > 0 else 1.0
+        row = [_format_step_num(x * m) for m in (1, 2, 4)]
+        return [row]
+
+    # 1:2:4:8 -> divisor = 15 (X, 2X, 4X, 8X)
+    x = (safe_bal / 15.0) if safe_bal > 0 else 1.0
+    row = [_format_step_num(x * m) for m in (1, 2, 4, 8)]
+    return [row]
 
 
 class VirtualAgentState:
@@ -400,7 +405,7 @@ class BotState:
         self.entry_menu_open: bool = False
 
         self.entry_block: int = DEFAULT_ENTRY_BLOCK
-        self.real_block_count: int = 4
+        self.real_block_count: int = 3
 
         self.virtual_balance: float = 10_000_000.0
         self.real_balance: float = 0.0
@@ -423,7 +428,7 @@ class BotState:
         self.current_level: int = 1
         self.rev_level: int = 1
         self.block_index: int = 0
-        self.block_steps: List[List[int]] = [row[:] for row in DEFAULT_BLOCK_STEPS_4]
+        self.block_steps: List[List[Any]] = [row[:] for row in DEFAULT_BLOCK_STEPS_3]
 
         self.waiting_for_5_wins: bool = False
         self.signal_win_streak: int = 0
@@ -535,19 +540,12 @@ class BotState:
             return "S" if s == "B" else "B"
         return s
 
-    def step_amount_for_level(self, lvl: int) -> int:
-        if self.block_index < len(self.block_steps):
-            steps = self.block_steps[self.block_index]
-        else:
-            base_row = self.block_steps[-1] if self.block_steps else [800, 1600, 3200]
-            extra_blk_mult = 2 ** (self.block_index - (len(self.block_steps) - 1))
-            steps = [int(x * extra_blk_mult) for x in base_row]
-        rel_idx = max(0, lvl - self.level_min)
-        base_idx = min(len(steps) - 1, rel_idx)
-        extra_mult = 1
-        if rel_idx >= len(steps):
-            extra_mult = 2 ** (rel_idx - (len(steps) - 1))
-        return int(steps[base_idx] * extra_mult)
+    def step_amount_for_level(self, lvl: int) -> float:
+        base_row = self.block_steps[0] if self.block_steps else (
+            [2000, 4000, 8000, 16000] if self.real_block_count == 4 else [5000, 10000, 20000]
+        )
+        idx = max(0, min(len(base_row) - 1, lvl - 1))
+        return float(base_row[idx])
 
     @staticmethod
     def _extract_ordered_seq(items: List[Dict[str, Any]]) -> Tuple[List[int], List[str]]:
@@ -1055,14 +1053,25 @@ async def _check_and_stop_if_target_reached(app: Application, game_tag: str = ""
     return False
 
 
+def _format_step_rows_lines(bal: float, steps_rows: List[List[Any]], num_blocks: int) -> List[str]:
+    div_val = 15 if int(num_blocks) == 4 else 7
+    ratio_lbl = "1:2:4:8" if int(num_blocks) == 4 else "1:2:4"
+    lines: List[str] = []
+    for row in steps_rows:
+        for idx, amt in enumerate(row):
+            lines.append(f"အဆင့် {idx + 1}: {_fmt_amt(amt)}")
+    total_sum = sum(float(x) for row in steps_rows for x in row)
+    lines.append(f"စုစုပေါင်း: {_fmt_amt(total_sum)} ({ratio_lbl} {div_val} | Bal: {bal:,.2f})")
+    return lines
+
+
 def _apply_rebalance_for_balance(bal: float) -> str:
     state.block_steps = _compute_block_steps_from_balance(bal, state.real_block_count)
     state.last_rebalance_balance = bal
-    lines = [f"Bal: {bal:,.2f} (10% Next: {bal * 1.10:,.2f} | Blocks: {state.real_block_count} | Entry: B{state.entry_block})"]
+    lines = [f"Bal: {bal:,.2f} (10% Next: {bal * 1.10:,.2f} | Split: {state.real_block_count}x | Entry: B{state.entry_block})"]
     if state.split_active and state.reserved_balance > 0:
         lines.append(f"Reserved (50%): {state.reserved_balance:,.2f}")
-    for idx, row in enumerate(state.block_steps):
-        lines.append(f"B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}")
+    lines.extend(_format_step_rows_lines(bal, state.block_steps, state.real_block_count))
     return "\n".join(lines)
 
 
@@ -1076,6 +1085,9 @@ async def _set_block_count(update: Update, count: Optional[int] = None) -> None:
     else:
         state.real_block_count = 3 if int(state.real_block_count) == 4 else 4
 
+    if state.mode == "REAL":
+        await _fetch_real_balance_cached(force=True)
+
     bal = state.split_working_balance()
     state.block_steps = _compute_block_steps_from_balance(bal, state.real_block_count)
     if state.block_index >= len(state.block_steps):
@@ -1084,13 +1096,12 @@ async def _set_block_count(update: Update, count: Optional[int] = None) -> None:
         state.rev_level = 1
         state.block_wins_count = 0
 
-    rows_txt = "\n".join(
-        f"B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}"
-        for idx, row in enumerate(state.block_steps)
-    )
+    ratio_lbl = "1:2:4:8" if state.real_block_count == 4 else "1:2:4"
+    div_val = 15 if state.real_block_count == 4 else 7
+    rows_txt = "\n".join(_format_step_rows_lines(bal, state.block_steps, state.real_block_count))
     if update.message:
         await update.message.reply_text(
-            f"{E_BRICK} Blocks set to {state.real_block_count} ({state.mode} | Bal: {bal:,.2f}):\n{rows_txt}",
+            f"{E_BRICK} {state.real_block_count} ခါခွဲ ({ratio_lbl} {div_val} | {state.mode}):\n{rows_txt}",
             reply_markup=_reply_keyboard(),
         )
 
@@ -1215,7 +1226,7 @@ def _format_agents_summary() -> str:
         for a in top_agents
     ]
     return (
-        f"{E_ROBOT} {TOTAL_AGENTS_COUNT} Strategy Agents (Unified B1..Bn | Blocks: {state.real_block_count} | Entry: B{state.entry_block} | Range {state.range_label})\n"
+        f"{E_ROBOT} {TOTAL_AGENTS_COUNT} Strategy Agents (Split: {state.real_block_count}x | Entry: B{state.entry_block} | Range {state.range_label})\n"
         f"{phase_txt}\n\n"
         f"{E_INFO} Top 8 by Block/Level:\n" + "\n".join(f" {r}" for r in rows)
     )
@@ -1237,7 +1248,7 @@ def _format_info_text() -> str:
         arm_str = "Armed" if state.trx_armed_by_win else "Wait-1st-WIN"
         game_label = f"TRX Direct Bet ({src_info['short']} #{src_info['topic_id']} | {trx_listener_str} | {arm_str})"
     else:
-        game_label = f"WINGO 30S (Unified B{cur_b} | Blocks:{state.real_block_count} | Entry:B{state.entry_block} | Range:{state.range_label})"
+        game_label = f"WINGO 30S (Split:{state.real_block_count}x | Entry:B{state.entry_block} | Range:{state.range_label})"
 
     bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_balance is None else f"{state.target_balance:,.2f}"
@@ -1258,7 +1269,7 @@ def _format_info_text() -> str:
         status_line = f"{E_WAIT} B0 (Wait loss -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)\n"
     else:
         status_line = (
-            f"{E_PIN} Block: B{cur_b} (Blocks: {state.real_block_count} | Entry: B{state.entry_block}) | "
+            f"{E_PIN} Block: B{cur_b} (Split: {state.real_block_count}x | Entry: B{state.entry_block}) | "
             f"Range({state.range_label}) Wins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
         )
 
@@ -1277,13 +1288,16 @@ def _format_info_text() -> str:
         else ""
     )
 
-    block_lines: List[str] = []
-    for idx, row in enumerate(state.block_steps):
-        mark = f" {E_WIN} (Active)" if state.block_index == idx else ""
-        block_lines.append(f"{E_BRICK} B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}{mark}")
+    ratio_lbl = "1:2:4:8" if state.real_block_count == 4 else "1:2:4"
+    div_val = 15 if state.real_block_count == 4 else 7
+    step_lines: List[str] = [f"{E_BRICK} {state.real_block_count} ခါခွဲ ({ratio_lbl} {div_val}):"]
+    for row in state.block_steps:
+        for idx, amt in enumerate(row):
+            mark = f" {E_WIN}" if (idx + 1) == active_lvl else ""
+            step_lines.append(f"  အဆင့် {idx + 1}: {_fmt_amt(amt)}{mark}")
 
     return (
-        f"{E_INFO} INFO (Unified Block B1..Bn | Blocks: {state.real_block_count} | Entry: B{state.entry_block} | Range {state.range_label})\n"
+        f"{E_INFO} INFO (Split: {state.real_block_count}x | Entry: B{state.entry_block} | Range {state.range_label})\n"
         f"{E_GAME} Game: {game_label} | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str}\n"
         f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | B{cur_b}\n"
         f"{E_TARGET} Bet Mode: {dir_label}\n"
@@ -1291,7 +1305,7 @@ def _format_info_text() -> str:
         f"{status_line}"
         f"{split_line}"
         f"{E_MONEY} Bal: {bal_val:,.2f} | {E_CASH} P/L: {state.net_pnl:+.2f} | {E_TARGET} TgtBal: {tgt_str}\n\n"
-        + "\n".join(block_lines)
+        + "\n".join(step_lines)
     )
 
 
@@ -1694,7 +1708,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             await _send_bet_log(
                 app,
                 f"{E_TARGET} BET [WINGO 30S | REAL | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (L{bet_lvl} | Range {state.range_label})\n"
-                f"{E_MONEY} Amount: {amt:,} | B{blk} (Entry: B{state.entry_block} | RangeWins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET})",
+                f"{E_MONEY} Amount: {_fmt_amt(amt)} | B{blk} (Entry: B{state.entry_block} | RangeWins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET})",
             )
         else:
             await _send_bet_log(
@@ -1717,7 +1731,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         await _send_bet_log(
             app,
             f"{E_TARGET} BET [WINGO 30S | {silent_tag} | {state.bet_direction}] \u2022 {short_next} \u2014 {side_word} (Sig:{side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
-            f"{E_MONEY} Amount: {amt:,} | B{blk} (RangeWins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET})",
+            f"{E_MONEY} Amount: {_fmt_amt(amt)} | B{blk} (RangeWins: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET})",
         )
 
 
@@ -1905,7 +1919,7 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
             await _send_bet_log(
                 app,
                 f"{E_TARGET} BET [TRX | REAL | {state.bet_direction}] \u2022 {suffix} \u2014 {side_word} (Sig:{raw_side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
-                f"{E_MONEY} Amount: {amt:,} | B{blk} (Entry: B{state.entry_block})",
+                f"{E_MONEY} Amount: {_fmt_amt(amt)} | B{blk} (Entry: B{state.entry_block})",
             )
         else:
             await _send_bet_log(
@@ -1927,7 +1941,7 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
         await _send_bet_log(
             app,
             f"{E_TARGET} BET [TRX | {silent_tag} | {state.bet_direction}] \u2022 {suffix} \u2014 {side_word} (Sig:{raw_side}{sig_lvl} | L{bet_lvl} | Range {state.range_label})\n"
-            f"{E_MONEY} Amount: {amt:,} | B{blk}",
+            f"{E_MONEY} Amount: {_fmt_amt(amt)} | B{blk}",
         )
 
 
@@ -2141,7 +2155,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _close_submenus()
     if update.message:
         await update.message.reply_text(
-            f"{E_ROBOT} Bot Ready (Unified Block B1..Bn | Blocks: {state.real_block_count} | Entry: B{state.entry_block} | Range {state.range_label}).",
+            f"{E_ROBOT} Bot Ready (Split: {state.real_block_count}x | Entry: B{state.entry_block} | Range {state.range_label}).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2313,7 +2327,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         state.reset_trx_cycle(require_initial_win=True)
     if update.message:
         await update.message.reply_text(
-            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | B{state.current_block_number()} | Blocks:{state.real_block_count} | Entry:B{state.entry_block} | Range {state.range_label}).",
+            f"{E_WIN} Auto-Bet STARTED ({state.active_game} | {state.mode} | B{state.current_block_number()} | Split:{state.real_block_count}x | Entry:B{state.entry_block} | Range {state.range_label}).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2436,7 +2450,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         elif low == "mistake":
             await _set_trx_signal_source(update, "mistake")
         else:
-            next_key = "mistake" if state.trx_signal_source == "pioneer" else "pioneer"
+            next_key = "pioneer" if state.trx_signal_source == "mistake" else "mistake"
             await _set_trx_signal_source(update, next_key)
     elif low.startswith("sig:") or low in ("follow", "reverse", "အတည့်", "ပြောင်းပြန်"):
         if low.startswith("sig:"):
@@ -2522,7 +2536,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif low.startswith("wingo"):
         state.active_game = "WINGO"
-        await update.message.reply_text(f"Active game: WINGO 30S (Unified B1..Bn | Blocks: {state.real_block_count} | Entry: B{state.entry_block} | TRX paused)", reply_markup=_reply_keyboard())
+        await update.message.reply_text(f"Active game: WINGO 30S (Split: {state.real_block_count}x | Entry: B{state.entry_block} | TRX paused)", reply_markup=_reply_keyboard())
     elif low.startswith("trx"):
         state.active_game = "TRX"
         conn_note = "Connected" if state.telethon_connected else "Connecting..."
