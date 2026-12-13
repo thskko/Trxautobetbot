@@ -1407,22 +1407,21 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         )
         return
 
-    # Advance active block on full range loss:
-    # e.g., vB6 / R:B1 lost -> next block is vB7 / R:B2 (and 5 wins on R:B2 / vB7 will reset & wait for next vB6 agent)
+    # A full-range block loss must NOT advance immediately.
+    # Keep the failed block selected and collect 5 consecutive signal wins first.
+    # Only _apply_win_progression() may move to pending_block_target_after_5_wins.
     next_r_idx = min(max_r_idx, state.block_index + 1)
-    state.block_index = next_r_idx
     state.current_level = 1
     state.rev_level = 1
     state.block_wins_count = 0
-    state.waiting_for_5_wins = False
+    state.waiting_for_5_wins = True
     state.signal_win_streak = 0
-    _sync_sniper_agent_vb_to_real_block()
-    ag = state.get_agent(state.sniper_agent_id)
-    vb_txt = f" / vB{ag.block_index + 1}" if (state.sniper_active and ag) else ""
+    state.pending_block_target_after_5_wins = next_r_idx
     await _send_bet_log(
         app,
         f"{E_WARN} [{game_tag}] Range {state.range_label} max (L{state.level_max}) lost!{flip_note} "
-        f"Advancing directly to R:B{state.block_index + 1}{vb_txt} (L1) | 5 wins here will reset & wait for next vB6 Agent.",
+        f"Waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins (0/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}) "
+        f"before advancing to R:B{next_r_idx + 1} (L1).",
     )
 
 
