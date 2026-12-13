@@ -66,8 +66,11 @@ BOT_PASSWORD = (os.getenv("BOT_PASSWORD", "") or "").strip()
 
 # Telethon Userbot Listener Config (ROCK STAR VIP PARADISE -> Mistake 51 Area / Pioneer Plus V2.0)
 TG_API_ID = int(os.getenv("TG_API_ID", "27943128"))
-TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
-TG_SESSION_STRING = os.getenv("TG_SESSION_STRING", "").strip()
+TG_API_HASH = os.getenv("TG_API_HASH", "a4dcdb49ffb0a13a30e6060a73205").strip()
+TG_SESSION_STRING = os.getenv(
+    "TG_SESSION_STRING",
+    "1BVtsOHUBu14qUdrvm-ox9anHNYBzrgtitLj3mqvwhG-kOYN4leYMcZzX3u7ROBkqLK3vcXeQPrUdcWK6o5OFHaaOcEAW6faAPGzeQuBji6P0v5xsZ-7Q0vI4ABbyJPkVec9HHztlvdyi7jCOq5Lvw8RZF28QLyKXDtovaZvXQSejZTC8g8dcELp4cqLT9TyyN7APCHcQ-HMDRaLqzftOKP_oPzz7S93Lj0n-TpioKXXVWedgLKH_t1C-zg-AgjI9p0yHPT64d7RLSyLQyCPe4VA-lGOkRjRYL5Y33LVaoVmoslGffbDz5_rify73nLrEUzQfMJPrWxG1aJay4sMz2uvSQ67DBeg=",
+).strip()
 TRX_SOURCE_CHANNEL_ID = int(os.getenv("TRX_SOURCE_CHANNEL_ID", "-1003275175053"))
 
 MISTAKE_TOPIC_ID = int(os.getenv("TRX_MISTAKE_TOPIC_ID", os.getenv("TRX_TARGET_TOPIC_ID", "886107")))
@@ -123,7 +126,6 @@ RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
     "5-7": (5, 7),
 }
 REQUIRED_WINS_TO_ADVANCE_OR_RESET = 5
-RECOVERY_WINS_REQUIRED = 3
 BLOCKS_TO_FLIP_DIRECTION = 2
 
 BASE_29_STRATEGY_NAMES: List[str] = [
@@ -368,9 +370,6 @@ class VirtualAgentState:
         self.pending_side: str = "B"
         self.pending_level: int = 1
         self.pending_in_range: bool = False
-        self.sniper_used: bool = False
-        self.signal_history: List[Dict[str, Any]] = []
-        self.result_history: List[Dict[str, Any]] = []
 
     def reset_to_vb1(self) -> None:
         self.block_index = 0
@@ -379,7 +378,6 @@ class VirtualAgentState:
         self.waiting_for_5_wins = False
         self.win_streak_wait = 0
         self.pending_block_target = 0
-        self.sniper_used = False
 
     def win_rate_pct(self) -> int:
         tot = self.total_wins + self.total_losses
@@ -431,9 +429,6 @@ class BotState:
 
         self.waiting_for_5_wins: bool = False
         self.signal_win_streak: int = 0
-        self.recovery_waiting: bool = False
-        self.recovery_win_count: int = 0
-        self.recovery_target_block: int = 0
         self.pending_block_target_after_5_wins: int = 0
         self.resume_b1_after_5_wins: bool = False
         self.consecutive_lost_blocks: int = 0
@@ -446,6 +441,10 @@ class BotState:
         ]
         self.sniper_active: bool = False
         self.sniper_agent_id: Optional[int] = None
+        # Agents already used by a completed REAL sniper cycle are not re-selected
+        # while they remain at vB6 or above. They become eligible again after
+        # their own independent Virtual progression returns them below vB6.
+        self.sniper_used_agent_ids: set[int] = set()
         self.sniper_last_vb_idx: int = -1
         self.sniper_last_signal_side: str = "B"
         self.sniper_last_signal_issue: str = ""
@@ -486,10 +485,14 @@ class BotState:
         return (3 if self.real_block_count == 3 else 4) - 1
 
     def reset_sniper_cycle(self, reset_sniper_agent_to_vb1: bool = False) -> None:
-        if reset_sniper_agent_to_vb1 and self.sniper_agent_id is not None:
+        # REAL-session reset must never mutate a Virtual agent. If the selected
+        # agent is still vB6+, mark it as already used so the next cycle selects
+        # a different eligible agent. Its own Virtual engine remains in charge
+        # of its block/level/history and may later make it eligible again.
+        if self.sniper_active and self.sniper_agent_id is not None:
             ag = self.get_agent(self.sniper_agent_id)
-            if ag is not None:
-                ag.reset_to_vb1()
+            if ag is not None and ag.block_index >= SNIPER_TRIGGER_VBLOCK_INDEX:
+                self.sniper_used_agent_ids.add(ag.agent_id)
         self.sniper_active = False
         self.sniper_agent_id = None
         self.sniper_last_vb_idx = -1
@@ -501,9 +504,6 @@ class BotState:
         self.block_wins_count = 0
         self.waiting_for_5_wins = False
         self.signal_win_streak = 0
-        self.recovery_waiting = False
-        self.recovery_win_count = 0
-        self.recovery_target_block = 0
         self.consecutive_lost_blocks = 0
         self.flip_direction_on_next_block = False
 
@@ -1187,7 +1187,7 @@ def _format_agents_summary() -> str:
     else:
         sniper_txt = f"{E_WAIT} Waiting for any Agent (A001-A300) to reach vB6 (L1) -> REAL B1..."
 
-    vb6_plus = [a for a in state.agents if a.block_index >= SNIPER_TRIGGER_VBLOCK_INDEX and not a.waiting_for_5_wins]
+    vb6_plus = [a for a in state.agents if a.block_index >= SNIPER_TRIGGER_VBLOCK_INDEX]
     if vb6_plus:
         vb6_line = ", ".join(f"{a.code}(vB{a.block_index + 1}/L{a.level})" for a in vb6_plus[:8])
     else:
@@ -1236,9 +1236,7 @@ def _format_info_text() -> str:
     tot_games = state.wins + state.losses
     wr = int(round((state.wins / tot_games) * 100)) if tot_games > 0 else 62
 
-    if state.recovery_waiting:
-        status_line = f"{E_WAIT} Recovery: {state.recovery_win_count}/{RECOVERY_WINS_REQUIRED} wins (any level) -> B{state.recovery_target_block + 1}\n"
-    elif state.waiting_for_5_wins:
+    if state.waiting_for_5_wins:
         status_line = f"{E_WAIT} Wait {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins: {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} -> Next B{state.pending_block_target_after_5_wins + 1}\n"
     elif state.mode == "REAL" and state.b0_gate_on and not state.block_armed_by_loss:
         status_line = f"{E_WAIT} B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)\n"
@@ -1315,45 +1313,28 @@ def _maybe_flip_direction_on_next_block() -> str:
 
 
 def _sync_sniper_agent_vb_to_real_block() -> None:
-    """Intentionally does not synchronize REAL progression into Virtual agents.
-
-    The selected agent supplies the REAL prediction only. Its own virtual block,
-    level, counters and history remain fully independent of REAL outcomes.
-    """
+    """Mirror selected Virtual agent progress into REAL state without editing the agent."""
+    if not state.sniper_active or state.sniper_agent_id is None:
+        return
     ag = state.get_agent(state.sniper_agent_id)
-    if ag is not None:
-        state.sniper_last_vb_idx = ag.block_index
+    if ag is None:
+        return
+    mapped_r_idx = min(state.max_real_block_index(), max(0, ag.block_index - SNIPER_TRIGGER_VBLOCK_INDEX))
+    if mapped_r_idx > state.block_index:
+        state.block_index = mapped_r_idx
+        state.current_level = max(1, ag.level)
+        state.rev_level = max(1, ag.level)
+        state.block_wins_count = 0
+        state.waiting_for_5_wins = False
+        state.signal_win_streak = 0
+    elif state.bet_direction != "REVERSE":
+        # FOLLOW mode mirrors the agent's current signal level. REVERSE keeps
+        # its separate reverse-level progression.
+        state.current_level = max(1, ag.level)
+    state.sniper_last_vb_idx = ag.block_index
 
 
 async def _apply_win_progression(app: Application, game_tag: str) -> None:
-    # A full-range failure starts a cumulative 3-win recovery. Wins count at
-    # any level; losses do not erase already accumulated recovery wins.
-    if state.recovery_waiting:
-        state.recovery_win_count += 1
-        if state.recovery_win_count >= RECOVERY_WINS_REQUIRED:
-            target_b = min(state.max_real_block_index(), state.recovery_target_block)
-            state.block_index = target_b
-            state.current_level = 1
-            state.rev_level = 1
-            state.block_wins_count = 0
-            state.recovery_waiting = False
-            state.recovery_win_count = 0
-            state.recovery_target_block = 0
-            flip_msg = _maybe_flip_direction_on_next_block()
-            await _send_bet_log(
-                app,
-                f"{E_WIN} [{game_tag}] Recovery {RECOVERY_WINS_REQUIRED} Wins reached! "
-                f"Advancing to B{state.block_index + 1} (L1).{flip_msg}",
-            )
-        else:
-            await _send_bet_log(
-                app,
-                f"{E_WAIT} [{game_tag}] Recovery Win {state.recovery_win_count}/{RECOVERY_WINS_REQUIRED} "
-                f"(any level; next B{state.recovery_target_block + 1}).",
-            )
-        return
-
-    # Existing B0 gate remains a separate 5-win rule.
     if state.waiting_for_5_wins:
         state.signal_win_streak += 1
         if state.signal_win_streak >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
@@ -1368,25 +1349,23 @@ async def _apply_win_progression(app: Application, game_tag: str) -> None:
                 state.block_armed_by_loss = True
                 state.resume_b1_after_5_wins = False
             flip_msg = _maybe_flip_direction_on_next_block()
+            state.current_level = 1
+            state.rev_level = 1
+            _sync_sniper_agent_vb_to_real_block()
+            ag = state.get_agent(state.sniper_agent_id)
+            vb_note = f" / vB{ag.block_index + 1}" if (state.sniper_active and ag) else ""
             await _send_bet_log(
                 app,
-                f"{E_WIN} [{game_tag}] {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins reached! "
-                f"Starting B{state.block_index + 1} (L1){flip_msg}.",
+                f"{E_WIN} [{game_tag}] {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} Wins reached! Advancing to R:B{state.block_index + 1}{vb_note} (5W reset to 0/5, Range {state.range_label}){flip_msg}.",
             )
         else:
             await _send_bet_log(
                 app,
-                f"{E_WAIT} [{game_tag}] Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} "
-                f"to start B{state.pending_block_target_after_5_wins + 1}.",
+                f"{E_WAIT} [{game_tag}] {state.bet_direction} Win {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} (Waiting for R:B{state.pending_block_target_after_5_wins + 1}).",
             )
 
 
 async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int) -> None:
-    if state.recovery_waiting:
-        # Keep collecting cumulative recovery wins while levels continue cycling.
-        state.current_level = state.level_min if prev_lvl >= state.level_max else max(state.level_min, prev_lvl + 1)
-        state.rev_level = state.level_min if prev_lvl >= state.level_max else max(state.level_min, prev_lvl + 1)
-        return
     if prev_lvl < state.level_max:
         return
 
@@ -1401,8 +1380,8 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         state.resume_b1_after_5_wins = True
         await _send_bet_log(
             app,
-            f"{E_WAIT} [{game_tag}] B0 loss through L{state.level_max}! Waiting for "
-            f"{REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins before B1 (L1).",
+            f"{E_WAIT} [{game_tag}] B0 loss up to L{state.level_max} completed! "
+            f"Waiting for {REQUIRED_WINS_TO_ADVANCE_OR_RESET} {state.bet_direction} wins before starting B1 (L1).",
         )
         return
 
@@ -1412,7 +1391,7 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         if state.consecutive_lost_blocks >= BLOCKS_TO_FLIP_DIRECTION:
             state.flip_direction_on_next_block = True
             next_dir = "REVERSE" if state.bet_direction == "FOLLOW" else "FOLLOW"
-            flip_note = f" [{BLOCKS_TO_FLIP_DIRECTION} blocks lost -> direction switches to {next_dir} after recovery]"
+            flip_note = f" [{BLOCKS_TO_FLIP_DIRECTION} blocks lost -> will switch {state.bet_direction} to {next_dir} after {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins]"
 
     max_r_idx = state.max_real_block_index()
     if state.block_index >= max_r_idx:
@@ -1427,126 +1406,120 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
                 state.real_balance = bal
                 if state.cached_real_balance is not None:
                     state.cached_real_balance = bal
-        state.reset_sniper_cycle(reset_sniper_agent_to_vb1=False)
-        state.block_armed_by_loss = not state.b0_gate_on
+
+        state.reset_sniper_cycle(reset_sniper_agent_to_vb1=True)
         state.waiting_for_5_wins = state.b0_gate_on
         state.resume_b1_after_5_wins = state.b0_gate_on
+        state.block_armed_by_loss = not state.b0_gate_on
         details = _apply_rebalance_for_balance(bal)
         await _send_bet_log(
             app,
-            f"{E_WARN} [{game_tag}] Maximum REAL block B{max_r_idx + 1} fully lost!{flip_note} "
-            f"REAL cycle released and rebalanced:\n{details}",
+            f"{E_WARN} [{game_tag}] Max REAL block R:B{max_r_idx + 1} (L{state.level_max}) lost!{flip_note} Resetting Sniper & rebalanced:\n{details}",
         )
         return
 
-    target_idx = state.block_index + 1
-    state.recovery_waiting = True
-    state.recovery_win_count = 0
-    state.recovery_target_block = target_idx
+    # Advance active block on full range loss:
+    # e.g., vB6 / R:B1 lost -> next block is vB7 / R:B2 (and 5 wins on R:B2 / vB7 will reset & wait for next vB6 agent)
+    next_r_idx = min(max_r_idx, state.block_index + 1)
+    state.block_index = next_r_idx
     state.current_level = 1
     state.rev_level = 1
     state.block_wins_count = 0
+    state.waiting_for_5_wins = False
+    state.signal_win_streak = 0
+    _sync_sniper_agent_vb_to_real_block()
+    ag = state.get_agent(state.sniper_agent_id)
+    vb_txt = f" / vB{ag.block_index + 1}" if (state.sniper_active and ag) else ""
     await _send_bet_log(
         app,
-        f"{E_WARN} [{game_tag}] Range {state.range_label} fully lost in B{state.block_index + 1}!{flip_note} "
-        f"Waiting for {RECOVERY_WINS_REQUIRED} cumulative wins at ANY level, then advance to B{target_idx + 1} (L1).",
+        f"{E_WARN} [{game_tag}] Range {state.range_label} max (L{state.level_max}) lost!{flip_note} "
+        f"Advancing directly to R:B{state.block_index + 1}{vb_txt} (L1) | 5 wins here will reset & wait for next vB6 Agent.",
     )
 
 
 def _record_block_win_and_check_reset(app_mode: str) -> Tuple[str, bool]:
-    """Count actual bet wins; B2+ five wins return to B1 and release REAL lock."""
+    """
+    Returns (message_note, completed_5_wins_cycle).
+    When 5 wins are completed, resets only the REAL sniper session. The selected
+    Virtual agent is never reset here; its own Virtual progression is independent.
+    """
     state.block_wins_count += 1
     ag = state.get_agent(state.sniper_agent_id)
     vb_label = f" / vB{ag.block_index + 1}" if (state.sniper_active and ag) else ""
-    if state.block_index >= 1 and state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+    if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
         done_b = state.block_index + 1
-        # Release the current REAL agent without touching its Virtual state.
-        state.block_index = 0
-        state.current_level = 1
-        state.rev_level = 1
-        state.block_wins_count = 0
-        state.recovery_waiting = False
-        state.recovery_win_count = 0
-        state.recovery_target_block = 0
-        if app_mode == "REAL" and state.active_game == "WINGO":
-            state.reset_sniper_cycle(reset_sniper_agent_to_vb1=False)
+        state.reset_sniper_cycle(reset_sniper_agent_to_vb1=True)
+        if app_mode == "REAL" and state.b0_gate_on:
+            state.block_armed_by_loss = False
         return (
-            f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on B{done_b}{vb_label} completed! "
-            f"Returning to B1 and releasing current REAL agent; waiting for another eligible vB6+ agent.",
+            f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on R:B{done_b}{vb_label} completed! "
+            f"Resetting & waiting for next Agent reaching vB6 (L1).",
             True,
         )
-    if state.block_wins_count >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
-        # B1 is the base block; its five wins do not promote/reset the agent.
-        state.block_wins_count = 0
     return (
-        f"\n{E_PIN} B{state.block_index + 1}{vb_label} Win progress: "
-        f"{state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}",
+        f"\n{E_PIN} R:B{state.block_index + 1}{vb_label} Win progress: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}",
         False,
     )
 
 
 def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[VirtualAgentState]:
-    """Settle each independent agent. Full-range failure requires 3 cumulative wins."""
+    """
+    Settles each agent's virtual prediction for `latest_issue` using uncapped virtual block
+    progression on losses (vB1 -> vB2 -> ... -> vB6 -> vB7 -> vB8...) and 5-win rules.
+    Returns list of agents newly reaching vB6 (L1).
+    """
+    newly_at_vb6: List[VirtualAgentState] = []
     for ag in state.agents:
         if not ag.pending_issue or not _issue_matches(ag.pending_issue, latest_issue):
             continue
         p_side = ag.pending_side
         p_lvl = ag.pending_level
         p_in_range = ag.pending_in_range
-        settled_issue = ag.pending_issue
-        settled_block = ag.block_index
         ag.pending_issue = ""
-        won = (p_side == latest_bs)
-        ag.result_history.append({
-            "issue": settled_issue,
-            "signal": p_side,
-            "result": latest_bs,
-            "won": won,
-            "block": settled_block,
-            "level": p_lvl,
-            "recovery": ag.waiting_for_5_wins,
-        })
-        if len(ag.result_history) > 2000:
-            del ag.result_history[:-2000]
 
+        won = (p_side == latest_bs)
         if won:
             ag.total_wins += 1
             if ag.waiting_for_5_wins:
-                ag.win_streak_wait += 1  # cumulative; any level; loss never clears it
-                if ag.win_streak_wait >= RECOVERY_WINS_REQUIRED:
-                    prev_vb = ag.block_index
+                ag.win_streak_wait += 1
+                if ag.win_streak_wait >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
                     target_vb = max(0, ag.pending_block_target)
+                    prev_vb = ag.block_index
                     ag.block_index = target_vb
                     ag.level = 1
                     ag.wins_in_block = 0
                     ag.waiting_for_5_wins = False
                     ag.win_streak_wait = 0
-                    if target_vb >= SNIPER_TRIGGER_VBLOCK_INDEX and prev_vb < SNIPER_TRIGGER_VBLOCK_INDEX:
-                        pass
+                    if target_vb == SNIPER_TRIGGER_VBLOCK_INDEX and prev_vb < SNIPER_TRIGGER_VBLOCK_INDEX:
+                        newly_at_vb6.append(ag)
             else:
                 ag.level = 1
                 if p_in_range:
                     ag.wins_in_block += 1
-                    if ag.block_index >= 1 and ag.wins_in_block >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
+                    if ag.block_index >= 2 and ag.wins_in_block >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
                         ag.reset_to_vb1()
+                        state.sniper_used_agent_ids.discard(ag.agent_id)
                     elif ag.wins_in_block >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
                         ag.wins_in_block = 0
         else:
             ag.total_losses += 1
-            if ag.waiting_for_5_wins:
-                # Keep the accumulated recovery wins; rotate through configured levels.
-                ag.level = state.level_min if p_lvl >= state.level_max else max(state.level_min, p_lvl + 1)
-            else:
+            if not ag.waiting_for_5_wins:
                 next_l = p_lvl + 1
                 if next_l > state.level_max:
-                    ag.waiting_for_5_wins = True
-                    ag.win_streak_wait = 0
-                    ag.pending_block_target = ag.block_index + 1
-                    ag.level = state.level_min
+                    prev_vb = ag.block_index
+                    next_vb = prev_vb + 1  # uncapped: vB6 -> vB7 -> vB8...
                     ag.wins_in_block = 0
+                    ag.level = 1
+                    ag.block_index = next_vb
+                    ag.waiting_for_5_wins = False
+                    ag.win_streak_wait = 0
+                    ag.pending_block_target = next_vb
+                    if next_vb == SNIPER_TRIGGER_VBLOCK_INDEX and prev_vb < SNIPER_TRIGGER_VBLOCK_INDEX:
+                        newly_at_vb6.append(ag)
                 else:
                     ag.level = max(state.level_min, next_l)
-    return []
+
+    return newly_at_vb6
 
 
 async def _sync_sniper_with_virtual_agents(
@@ -1554,47 +1527,78 @@ async def _sync_sniper_with_virtual_agents(
     newly_at_vb6: List[VirtualAgentState],
     short_issue: str,
 ) -> None:
-    """Choose randomly among all eligible vB6+ agents; never sync REAL results back."""
-    if state.active_game != "WINGO" or state.mode != "REAL" or state.sniper_active:
+    """Select a random unused vB6+ agent, or mirror/release the active agent.
+
+    REAL reset/release never changes a Virtual agent's own block, level, counters,
+    prediction history, or strategy. An agent is not selected twice while it
+    remains vB6+ after a completed REAL cycle.
+    """
+    if state.active_game != "WINGO" or state.mode != "REAL":
         return
 
-    eligible = [
-        a for a in state.agents
-        if a.block_index >= SNIPER_TRIGGER_VBLOCK_INDEX
-        and a.level == 1
-        and not a.waiting_for_5_wins
-        and not a.sniper_used
-    ]
-    if not eligible:
+    active_ag = state.get_agent(state.sniper_agent_id) if state.sniper_active else None
+    if state.sniper_active and active_ag is None:
+        state.reset_sniper_cycle(reset_sniper_agent_to_vb1=False)
+        active_ag = None
+
+    # If the active agent's own Virtual progression naturally returned below
+    # vB6, release it. Do not reset it or push it back to any other block.
+    if active_ag is not None and active_ag.block_index < SNIPER_TRIGGER_VBLOCK_INDEX:
+        released_code = active_ag.code
+        state.sniper_used_agent_ids.discard(active_ag.agent_id)
+        state.reset_sniper_cycle(reset_sniper_agent_to_vb1=False)
+        await _send_bet_log(
+            app,
+            f"{E_INFO} Sniper {released_code} naturally returned below vB6 in Virtual. "
+            f"REAL session released; Virtual agent state preserved.",
+        )
+        active_ag = None
+
+    # With no active sniper, choose randomly from every currently eligible
+    # vB6+ agent not already consumed by a previous REAL 5-win cycle.
+    if active_ag is None:
+        eligible = [
+            ag for ag in state.agents
+            if ag.block_index >= SNIPER_TRIGGER_VBLOCK_INDEX
+            and ag.agent_id not in state.sniper_used_agent_ids
+        ]
+        if not eligible:
+            return
+        chosen = random.choice(eligible)
+        state.sniper_active = True
+        state.sniper_agent_id = chosen.agent_id
+        state.sniper_last_vb_idx = chosen.block_index
+        state.block_index = 0  # vB6 -> REAL B1
+        state.current_level = max(1, chosen.level)
+        state.rev_level = max(1, chosen.level)
+        state.block_wins_count = 0
+        state.waiting_for_5_wins = False
+        state.signal_win_streak = 0
+        state.consecutive_lost_blocks = 0
+        state.flip_direction_on_next_block = False
+        await _send_bet_log(
+            app,
+            f"{E_ALERT} SNIPER SELECTED [{chosen.code} — {chosen.name}] at {short_issue}!\n"
+            f"• Virtual: vB{chosen.block_index + 1} (L{chosen.level}) | WR: {chosen.win_rate_pct()}%\n"
+            f"• REAL Action: Start R:B1 (L{chosen.level}) | 5W target: 0/5 | Random from {len(eligible)} eligible agent(s).",
+        )
+        await _send_signal_channel(
+            app,
+            f"{E_ALERT} SNIPER READY [{chosen.code} — {chosen.name}]\n"
+            f"• Virtual: vB{chosen.block_index + 1} (L{chosen.level}) | WR: {chosen.win_rate_pct()}%\n"
+            f"• REAL Action: Start R:B1 (L{chosen.level})",
+        )
         return
 
-    chosen = random.choice(eligible)
-    chosen.sniper_used = True
-    state.sniper_active = True
-    state.sniper_agent_id = chosen.agent_id
-    state.sniper_last_vb_idx = chosen.block_index
-    state.block_index = 0
-    state.current_level = 1
-    state.rev_level = 1
-    state.block_wins_count = 0
-    state.waiting_for_5_wins = False
-    state.signal_win_streak = 0
-    state.recovery_waiting = False
-    state.recovery_win_count = 0
-    state.recovery_target_block = 0
-    state.consecutive_lost_blocks = 0
-    state.flip_direction_on_next_block = False
-    await _send_bet_log(
-        app,
-        f"{E_ALERT} SNIPER SELECTED [{chosen.code} — {chosen.name}] at {short_issue}!\n"
-        f"• Virtual: vB{chosen.block_index + 1} (L{chosen.level}) | WR: {chosen.win_rate_pct()}%\n"
-        f"• REAL: Start B1 (L1); agent Virtual state remains independent.",
-    )
-    await _send_signal_channel(
-        app,
-        f"{E_ALERT} SNIPER READY [{chosen.code} — {chosen.name}]\n"
-        f"• Virtual: vB{chosen.block_index + 1} (L{chosen.level})\n• REAL: Start B1 (L1)",
-    )
+    # Active sniper: read the Virtual agent state and mirror it into REAL only.
+    _sync_sniper_agent_vb_to_real_block()
+    if active_ag.block_index > state.sniper_last_vb_idx:
+        state.sniper_last_vb_idx = active_ag.block_index
+        await _send_bet_log(
+            app,
+            f"{E_WARN} Sniper {active_ag.code} Virtual advanced to vB{active_ag.block_index + 1} "
+            f"(L{active_ag.level}) -> REAL mirrors R:B{state.block_index + 1} (L{state.current_level}).",
+        )
 
 
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
@@ -1687,8 +1691,9 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                     f"{E_BRIEFCASE} Bal: {(state.real_balance if mode == 'REAL' else state.virtual_balance):,.2f} | Net P/L: {state.net_pnl:+.2f}{lvl_note}",
                 )
 
-    if not completed_5w_reset:
-        await _sync_sniper_with_virtual_agents(app, newly_at_vb6, short_issue)
+    # Always run this after both Virtual-agent settlement and REAL settlement:
+    # it releases a completed sniper and selects the next unused vB6+ agent.
+    await _sync_sniper_with_virtual_agents(app, newly_at_vb6, short_issue)
 
     if sig_won is not None:
         await _check_auto_rebalance_10pct(app)
@@ -1721,21 +1726,17 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         ag.pending_side = p_side
         ag.pending_level = ag.level
         ag.pending_in_range = in_rng
-        ag.signal_history.append({
-            "issue": next_issue,
-            "side": p_side,
-            "block": ag.block_index,
-            "level": ag.level,
-            "recovery": ag.waiting_for_5_wins,
-        })
-        if len(ag.signal_history) > 2000:
-            del ag.signal_history[:-2000]
 
     sniper_ag = state.get_agent(state.sniper_agent_id)
     if state.mode == "REAL" and state.sniper_active and sniper_ag is not None:
         side = agent_preds.get(sniper_ag.agent_id, "B")
         ag_code = sniper_ag.code
         vb_tag = f"vB{sniper_ag.block_index + 1}"
+        # The REAL session mirrors the selected agent's Virtual signal level;
+        # it never writes back into the agent.
+        state.current_level = max(1, sniper_ag.level)
+        if state.bet_direction != "REVERSE":
+            state.rev_level = max(1, sniper_ag.level)
     else:
         side, _, _, _, _ = state.predict_side(items)
         ag_code = sniper_ag.code if sniper_ag else f"A{META_AGENT_ID:03d}"
@@ -1750,12 +1751,17 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
 
     if next_issue != state.last_sent_signal_issue:
         state.last_sent_signal_issue = next_issue
-        state.pending_signal = {
-            "issue": next_issue,
-            "side": side,
-            "level": sig_lvl,
-            "agent_code": ag_code,
-        }
+        if state.mode != "REAL" or state.active_game != "WINGO" or state.sniper_active:
+            state.pending_signal = {
+                "issue": next_issue,
+                "side": side,
+                "level": sig_lvl,
+                "agent_code": ag_code,
+            }
+        else:
+            # Meta predictions may still be displayed while waiting, but must
+            # not progress the REAL block before a vB6+ agent is selected.
+            state.pending_signal = None
         if state.signal_on:
             await _send_signal_channel(
                 app,
@@ -1777,7 +1783,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         print(f"[WINGO_SKIP_B0] next={short_next} waiting loss/5-wins to B1", flush=True)
         return
 
-    if state.waiting_for_5_wins or state.recovery_waiting:
+    if state.waiting_for_5_wins:
         print(f"[WINGO_SKIP_BET] next={short_next} waiting_for_5_wins=True", flush=True)
         return
 
@@ -2001,7 +2007,7 @@ async def _execute_trx_direct_bet(app: Application, suffix: str, raw_side: str) 
     if not state.can_place_block_bet():
         return
 
-    if state.waiting_for_5_wins or state.recovery_waiting:
+    if state.waiting_for_5_wins:
         await _send_bet_log(
             app,
             f"{E_WAIT} [TRX | {state.mode} | {state.bet_direction}] \u2022 {suffix} \u2014 L{bet_lvl} | Waiting {state.signal_win_streak}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins -> B{state.pending_block_target_after_5_wins + 1}",
@@ -2577,9 +2583,6 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         state.level_max = l_max
         state.waiting_for_5_wins = False
         state.signal_win_streak = 0
-        state.recovery_waiting = False
-        state.recovery_win_count = 0
-        state.recovery_target_block = 0
         _close_submenus()
         await update.message.reply_text(
             f"Range updated: {state.range_label} (Bet on L{l_min}-L{l_max})",
