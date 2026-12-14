@@ -1798,12 +1798,25 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         print(f"[WINGO_SKIP_B0] next={short_next} waiting loss/5-wins to B1", flush=True)
         return
 
-    recovery_all_levels = bool(is_real_sniper and sniper_ag.waiting_for_5_wins)
-    if state.waiting_for_5_wins and not recovery_all_levels:
-        print(f"[WINGO_SKIP_BET] next={short_next} waiting_for_5_wins=True", flush=True)
+    # Recovery rounds are VIRTUAL-only observation rounds. The selected agent
+    # continues collecting its cumulative 3 recovery wins, but REAL must not
+    # place a bet, calculate/use a stake, or create a pending REAL bet.
+    recovery_wait = bool(is_real_sniper and sniper_ag.waiting_for_5_wins)
+    if recovery_wait or state.waiting_for_5_wins:
+        progress = sniper_ag.win_streak_wait if recovery_wait else state.signal_win_streak
+        print(
+            f"[WINGO_SKIP_BET] next={short_next} recovery_wait=True progress={progress}/3",
+            flush=True,
+        )
+        if recovery_wait:
+            await _send_bet_log(
+                app,
+                f"{E_WAIT} [WINGO 30S | REAL | {state.bet_direction}] • {short_next} — "
+                f"Recovery {progress}/3 (Virtual only; REAL Bet OFF until next Block).",
+            )
         return
 
-    if not recovery_all_levels and (bet_lvl < state.level_min or bet_lvl > state.level_max):
+    if bet_lvl < state.level_min or bet_lvl > state.level_max:
         print(f"[WINGO_SKIP_BET] next={short_next} bet_lvl=L{bet_lvl} range={state.range_label}", flush=True)
         await _send_bet_log(
             app,
@@ -1855,8 +1868,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
             await _send_bet_log(
                 app,
                 f"{E_TARGET} BET [WINGO 30S | REAL | {state.bet_direction} | {ag_code} {vb_tag}] \u2022 {short_next} \u2014 {side_word} (L{bet_lvl} | Range {state.range_label})\n"
-                f"{E_MONEY} Amount: {amt:,} | R:B{blk} (5W: {state.block_wins_count}/5" +
-                (f" | Recovery: {state.signal_win_streak}/3)" if recovery_all_levels else ")"),
+                f"{E_MONEY} Amount: {amt:,} | R:B{blk} (5W: {state.block_wins_count}/5)",
             )
         else:
             await _send_bet_log(
