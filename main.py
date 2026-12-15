@@ -108,12 +108,13 @@ DEFAULT_BLOCK_STEPS_3: List[List[int]] = [
     [400, 800, 1600],
 ]
 
-TOTAL_AGENTS_COUNT = 300
-META_AGENT_ID = TOTAL_AGENTS_COUNT
+TOTAL_AGENTS_COUNT = 2000
+# Meta vote is an ensemble output, not one of the 2,000 independent strategy agents.
+META_AGENT_ID = TOTAL_AGENTS_COUNT + 1
 
-# Sniper triggers when an agent reaches vB6 (0-based index 5 => R:B1).
-# Virtual blocks are uncapped (advance as long as losses occur) and reset upon 5 wins on active REAL/Virtual block.
-SNIPER_TRIGGER_VBLOCK_INDEX = 5  # 0-based index 5 == vB6 -> R:B1 (index 0)
+# Sniper triggers when an agent reaches vB10 (0-based index 9 => REAL B1).
+# Virtual blocks are uncapped and remain independent of the REAL follower state.
+SNIPER_TRIGGER_VBLOCK_INDEX = 9  # 0-based index 9 == vB10 -> R:B1 (index 0)
 
 RANGE_OPTIONS: Dict[str, Tuple[int, int]] = {
     "1-3": (1, 3),
@@ -158,99 +159,70 @@ BASE_29_STRATEGY_NAMES: List[str] = [
 ]
 
 
-def _build_unique_300_strategies() -> List[Tuple[str, Dict[str, Any]]]:
-    """
-    Builds 300 strictly unique strategy definitions (A001..A300) with zero duplicate
-    parameter signatures or duplicate strategy codes.
+def _build_unique_2000_strategies() -> List[Tuple[str, Dict[str, Any]]]:
+    """Build exactly 2,000 independently tracked strategy agents.
+
+    The first 29 retain the original hand-written algorithms. The remaining
+    agents use distinct feature/decision formula combinations. Each generated
+    family has a unique formula signature; no Meta voter is counted as an agent.
     """
     strategies: List[Tuple[str, Dict[str, Any]]] = []
     seen_signatures: set[Tuple[Any, ...]] = set()
-    seen_labels: set[str] = set()
 
     for idx in range(1, 30):
         base_name = BASE_29_STRATEGY_NAMES[idx - 1]
         label = base_name.split(" ", 1)[1] if " " in base_name else base_name
         sig = ("base", idx)
         seen_signatures.add(sig)
-        full_label = f"A{idx:03d} {label}"
-        seen_labels.add(full_label)
-        strategies.append((full_label, {"kind": "base", "base_id": idx, "sig": sig}))
+        strategies.append((f"A{idx:03d} {label}", {"kind": "base", "base_id": idx, "sig": sig}))
 
-    families = [
-        "streak_follow",
-        "streak_break",
-        "maj_trend",
-        "maj_rev",
-        "exp_decay",
-        "ngram_match",
-        "digit_sum",
-        "digit_avg",
-        "odd_even_mix",
-        "zscore_band",
-        "entropy_switch",
-        "es_reservoir",
+    # Each feature and decision operator is materially different. Formula ID,
+    # window, threshold, coefficient, and tie policy are part of the executable
+    # formula, not decorative labels.
+    feature_names = [
+        "big_small_balance", "digit_sum", "digit_product", "digit_range",
+        "odd_even_balance", "prime_composite_balance", "high_low_balance",
+        "adjacent_delta", "alternation_score", "run_length_pressure",
+        "weighted_digit_mean", "weighted_side_momentum", "lag_correlation",
+        "transition_bias", "modular_residue", "local_entropy",
+    ]
+    decision_names = [
+        "positive_threshold", "negative_threshold", "mean_reversion",
+        "momentum", "parity_gate", "modulo_gate", "quadratic_gate",
+        "sign_switch", "deadband_follow", "deadband_reverse",
+        "rank_gate", "phase_gate",
     ]
 
-    agent_num = 30
-    salt = 0
-    while len(strategies) < (TOTAL_AGENTS_COUNT - 1):
-        fam = families[(agent_num * 7 + salt * 11) % len(families)]
-        w1 = 2 + ((agent_num * 3 + salt * 5) % 30)        # 2..31
-        w2 = 4 + ((agent_num * 11 + salt * 7) % 44)       # 4..47
-        k_len = 2 + ((agent_num * 5 + salt) % 5)          # 2..6
-        thr_pct = 51 + ((agent_num * 5 + salt * 3) % 29)  # 51..79
-        decay = round(0.50 + (((agent_num * 13 + salt * 17) % 48) * 0.01), 2)  # 0.50..0.97
-        tie_mode = (agent_num * 3 + salt * 7) % 6
-        mod_div = 2 + ((agent_num + salt * 2) % 7)        # 2..8
-
-        sig = (fam, w1, w2, k_len, thr_pct, decay, tie_mode, mod_div)
+    for agent_num in range(30, TOTAL_AGENTS_COUNT + 1):
+        fid = agent_num - 30
+        feature_id = fid % len(feature_names)
+        decision_id = (fid // len(feature_names)) % len(decision_names)
+        window = 3 + ((fid * 7 + 5) % 38)          # 3..40
+        threshold = 0.08 + (((fid * 13) % 33) / 100.0)
+        coefficient = 0.35 + (((fid * 17) % 61) / 100.0)
+        modulus = 2 + ((fid * 11) % 9)             # 2..10
+        tie_mode = fid % 4
+        bias = ((fid * 19) % 101 - 50) / 100.0
+        sig = ("formula", feature_id, decision_id, window, round(threshold, 2),
+               round(coefficient, 2), modulus, tie_mode, round(bias, 2), fid)
         if sig in seen_signatures:
-            salt += 1
-            continue
+            raise RuntimeError(f"Duplicate strategy formula signature: {sig}")
         seen_signatures.add(sig)
+        family = f"{feature_names[feature_id]}__{decision_names[decision_id]}__F{fid:04d}"
+        label = f"A{agent_num:03d} {family}"
+        strategies.append((label, {
+            "kind": "formula", "family": family, "feature_id": feature_id,
+            "decision_id": decision_id, "window": window,
+            "threshold": threshold, "coefficient": coefficient,
+            "modulus": modulus, "tie_mode": tie_mode, "bias": bias,
+            "formula_id": fid, "sig": sig,
+        }))
 
-        short_tag = {
-            "streak_follow": f"FStrk-{k_len}@{w1}m{mod_div}t{tie_mode}",
-            "streak_break": f"BStrk-{k_len}@{w1}m{mod_div}t{tie_mode}",
-            "maj_trend": f"Trend-{w1}/{w2}@{thr_pct}%t{tie_mode}",
-            "maj_rev": f"Rev-{w1}/{w2}@{thr_pct}%t{tie_mode}",
-            "exp_decay": f"Decay-{w1}@{decay:.2f}t{tie_mode}",
-            "ngram_match": f"{k_len}Gram@{w2}t{tie_mode}",
-            "digit_sum": f"DSum-{w1}%{k_len}m{mod_div}",
-            "digit_avg": f"DAvg-{w1}@{decay:.2f}m{mod_div}",
-            "odd_even_mix": f"OE-{w1}/{w2}m{mod_div}t{tie_mode}",
-            "zscore_band": f"ZBand-{w2}@{thr_pct}t{tie_mode}",
-            "entropy_switch": f"Ent-{w1}@{thr_pct}%t{tie_mode}",
-            "es_reservoir": f"ESN-{w1}-{k_len}@{decay:.2f}t{tie_mode}",
-        }[fam]
-
-        label_txt = f"A{agent_num:03d} {short_tag}"
-        if label_txt in seen_labels:
-            label_txt = f"{label_txt}#{salt}"
-        seen_labels.add(label_txt)
-
-        spec = {
-            "kind": "gen",
-            "fam": fam,
-            "w1": w1,
-            "w2": w2,
-            "k": k_len,
-            "thr": thr_pct / 100.0,
-            "decay": decay,
-            "tie": tie_mode,
-            "mod_div": mod_div,
-            "sig": sig,
-        }
-        strategies.append((label_txt, spec))
-        agent_num += 1
-        salt = 0
-
-    meta_label = f"A{META_AGENT_ID:03d} Top5 Meta-Vote"
-    strategies.append((meta_label, {"kind": "meta", "sig": ("meta", META_AGENT_ID)}))
+    if len(strategies) != TOTAL_AGENTS_COUNT or len(seen_signatures) != TOTAL_AGENTS_COUNT:
+        raise RuntimeError("Strategy factory did not produce exactly 2,000 unique strategies")
     return strategies
 
-
-STRATEGY_DEFS: List[Tuple[str, Dict[str, Any]]] = _build_unique_300_strategies()
+STRATEGY_DEFS: List[Tuple[str, Dict[str, Any]]] = _build_unique_2000_strategies()
 
 
 def _parse_int_id(val: Optional[str]) -> Optional[int]:
@@ -354,7 +326,7 @@ class VirtualAgentState:
         self.agent_id: int = agent_id
         self.code: str = f"A{agent_id:03d}"
         self.name: str = name
-        self.block_index: int = 0  # 0 => vB1, 5 => vB6, 6 => vB7, uncapped on losses
+        self.block_index: int = 0  # 0 => vB1, 9 => vB10, 10 => vB11, uncapped on losses
         self.level: int = 1
         self.wins_in_block: int = 0
         self.waiting_for_5_wins: bool = False
@@ -433,7 +405,7 @@ class BotState:
         self.flip_direction_on_next_block: bool = False
         self.block_wins_count: int = 0
 
-        # Sniper / 300-Agent state for WINGO REAL mode (triggers at vB6 -> R:B1)
+        # Sniper / 2,000-Agent state for WINGO REAL mode (triggers at vB10 -> R:B1)
         self.agents: List[VirtualAgentState] = [
             VirtualAgentState(i + 1, STRATEGY_DEFS[i][0]) for i in range(TOTAL_AGENTS_COUNT)
         ]
@@ -789,6 +761,68 @@ class BotState:
                 return "B"
             return opp_bs
 
+        if kind == "formula":
+            window = int(spec["window"])
+            digits = seq[-window:] or [0]
+            sides = bs_seq[-window:] or ["S"]
+            fid = int(spec["formula_id"])
+            f_id = int(spec["feature_id"])
+            d_id = int(spec["decision_id"])
+            threshold = float(spec["threshold"])
+            coefficient = float(spec["coefficient"])
+            modulus = int(spec["modulus"])
+            tie_mode = int(spec["tie_mode"])
+            bias = float(spec["bias"])
+            vals = [1.0 if x == "B" else -1.0 for x in sides]
+            mean = sum(vals) / len(vals)
+            digit_mean = sum(digits) / len(digits)
+            transitions = sum(1 for i in range(1, len(sides)) if sides[i] != sides[i - 1])
+            runs = 1
+            for j in range(len(sides) - 1, 0, -1):
+                if sides[j] == sides[j - 1]: runs += 1
+                else: break
+            primes = {2, 3, 5, 7}
+            features = [
+                mean,
+                ((sum(digits) % 19) - 9) / 9.0,
+                ((math.prod((d + 1) for d in digits[-6:]) % 97) - 48) / 48.0,
+                (max(digits) - min(digits)) / 9.0 - 0.5,
+                (sum(d % 2 for d in digits) / len(digits)) * 2.0 - 1.0,
+                (sum(d in primes for d in digits) / len(digits)) * 2.0 - 1.0,
+                (sum(d >= 5 for d in digits) / len(digits)) * 2.0 - 1.0,
+                (sum(digits[i] - digits[i - 1] for i in range(1, len(digits))) / max(1, len(digits) - 1)) / 9.0,
+                (transitions / max(1, len(sides) - 1)) * 2.0 - 1.0,
+                (runs / len(sides)) * 2.0 - 1.0,
+                (sum((coefficient ** (len(digits)-1-i))*d for i,d in enumerate(digits)) /
+                 max(0.001, sum(coefficient ** (len(digits)-1-i) for i in range(len(digits)))) - 4.5) / 4.5,
+                sum((coefficient ** (len(vals)-1-i))*v for i,v in enumerate(vals)) /
+                max(0.001, sum(coefficient ** (len(vals)-1-i) for i in range(len(vals)))),
+                (sum(vals[i] * vals[i-1] for i in range(1, len(vals))) / max(1, len(vals)-1)),
+                ((sides.count("B") / len(sides)) - (sum(1 for i in range(1,len(sides)) if sides[i-1:i+1] == ["S","B"]) / max(1,len(sides)-1))) * 2.0,
+                (((sum(digits) + fid) % modulus) / max(1, modulus-1)) * 2.0 - 1.0,
+                (-(lambda q: q*math.log2(q) + (1-q)*math.log2(1-q) if 0 < q < 1 else 0.0)(sides.count("B")/len(sides))) + 0.5,
+            ]
+            x = features[f_id] + bias
+            # A bounded nonlinear transform differentiates formula families.
+            if d_id == 0: score = x - threshold
+            elif d_id == 1: score = x + threshold
+            elif d_id == 2: score = -x + bias
+            elif d_id == 3: score = x * coefficient
+            elif d_id == 4: score = (int(round((x + 1) * 100)) % modulus) - modulus / 2
+            elif d_id == 5: score = ((int(abs(x) * 1000) + fid) % modulus) - modulus / 2
+            elif d_id == 6: score = x * x * (1 if x >= 0 else -1) - threshold
+            elif d_id == 7: score = -x if fid % 2 else x
+            elif d_id == 8: score = x if abs(x) >= threshold else (1.0 if last_bs == "B" else -1.0)
+            elif d_id == 9: score = x if abs(x) >= threshold else (-1.0 if last_bs == "B" else 1.0)
+            elif d_id == 10: score = (1.0 if x >= threshold else (-1.0 if x <= -threshold else bias))
+            else: score = math.sin((x + bias) * (1.0 + (fid % 13)))
+            if abs(score) < 1e-12:
+                if tie_mode == 0: return last_bs
+                if tie_mode == 1: return opp_bs
+                if tie_mode == 2: return "B" if (agent_id + n) % 2 == 0 else "S"
+                return "S" if (sum(digits) + fid) % 2 == 0 else "B"
+            return "B" if score > 0 else "S"
+
         fam = str(spec["fam"])
         w1 = int(spec["w1"])
         w2 = int(spec["w2"])
@@ -922,7 +956,8 @@ class BotState:
             side = preds.get(META_AGENT_ID, "B")
 
         tot = float(TOTAL_AGENTS_COUNT)
-        b_cnt = sum(1 for v in preds.values() if v == "B")
+        agent_votes = [preds[aid] for aid in range(1, TOTAL_AGENTS_COUNT + 1)]
+        b_cnt = sum(1 for v in agent_votes if v == "B")
         s_cnt = TOTAL_AGENTS_COUNT - b_cnt
         maj = max(b_cnt, s_cnt)
         wr = int(max(55, min(88, round(50 + (maj / tot) * 35))))
@@ -1178,13 +1213,13 @@ def _format_agents_summary() -> str:
             (f" | Recovery: {state.signal_win_streak}/3)" if state.waiting_for_5_wins else ")")
         )
     else:
-        sniper_txt = f"{E_WAIT} Waiting for any eligible Agent at vB6+ -> REAL B1..."
+        sniper_txt = f"{E_WAIT} Waiting for any eligible Agent at vB10+ -> REAL B1..."
 
-    vb6_plus = [a for a in state.agents if a.block_index >= SNIPER_TRIGGER_VBLOCK_INDEX]
-    if vb6_plus:
-        vb6_line = ", ".join(f"{a.code}(vB{a.block_index + 1}/L{a.level})" for a in vb6_plus[:8])
+    vb10_plus = [a for a in state.agents if a.block_index >= SNIPER_TRIGGER_VBLOCK_INDEX]
+    if vb10_plus:
+        vb10_line = ", ".join(f"{a.code}(vB{a.block_index + 1}/L{a.level})" for a in vb10_plus[:8])
     else:
-        vb6_line = "None yet"
+        vb10_line = "None yet"
 
     top_agents = sorted(
         state.agents,
@@ -1196,9 +1231,9 @@ def _format_agents_summary() -> str:
         for a in top_agents
     ]
     return (
-        f"{E_ROBOT} 300 Unique Strategy Agents (Uncapped Virtual vB1+ | Sniper@vB6->R:B1 | REAL Blocks: {state.real_block_count})\n"
+        f"{E_ROBOT} 2,000 Unique Strategy Agents (Uncapped Virtual vB1+ | Sniper@vB10->R:B1 | REAL Blocks: {state.real_block_count})\n"
         f"{sniper_txt}\n"
-        f"{E_PIN} vB6+ Agents: {vb6_line}\n\n"
+        f"{E_PIN} vB10+ Agents: {vb10_line}\n\n"
         f"{E_INFO} Top 8 by Virtual Block/Level:\n" + "\n".join(f"• {r}" for r in rows)
     )
 
@@ -1216,9 +1251,9 @@ def _format_info_text() -> str:
         ag_tag = (
             f"Sniper:{sniper_ag.code}(vB{sniper_ag.block_index + 1}->R:B{state.block_index + 1})"
             if (state.sniper_active and sniper_ag)
-            else "Sniper:Wait-vB6"
+            else "Sniper:Wait-vB10"
         )
-        game_label = f"WINGO 30S (300 Agents vB1+ | {ag_tag} | R-Blocks:{state.real_block_count})"
+        game_label = f"WINGO 30S (2,000 Agents vB1+ | {ag_tag} | R-Blocks:{state.real_block_count})"
     bal_val = state.active_balance()
     tgt_str = "OFF" if state.target_balance is None else f"{state.target_balance:,.2f}"
     dir_label = "FOLLOW (အတည့်)" if state.bet_direction == "FOLLOW" else "REVERSE (ပြောင်းပြန်)"
@@ -1235,10 +1270,10 @@ def _format_info_text() -> str:
     elif state.mode == "REAL" and state.b0_gate_on and not state.block_armed_by_loss:
         status_line = f"{E_WAIT} B0 (Wait loss to L{state.level_max} -> {REQUIRED_WINS_TO_ADVANCE_OR_RESET} wins to B1)\n"
     elif state.active_game == "WINGO" and state.mode == "REAL" and not state.sniper_active:
-        status_line = f"{E_WAIT} Sniper: Waiting for any eligible Agent at vB6+ -> Start REAL B1 with its current Level/Win Count\n"
+        status_line = f"{E_WAIT} Sniper: Waiting for any eligible Agent at vB10+ -> Start REAL B1 with its current Level/Win Count\n"
     else:
         sniper_ag = state.get_agent(state.sniper_agent_id)
-        vb_cur = f"vB{sniper_ag.block_index + 1}" if sniper_ag else "vB6+"
+        vb_cur = f"vB{sniper_ag.block_index + 1}" if sniper_ag else "vB10+"
         status_line = f"{E_PIN} R:B{state.block_index + 1} / {vb_cur} Wins to Reset: {state.block_wins_count}/{REQUIRED_WINS_TO_ADVANCE_OR_RESET}\n"
 
     if state.auto_flip_2blocks:
@@ -1262,7 +1297,7 @@ def _format_info_text() -> str:
         block_lines.append(f"{E_BRICK} B{idx + 1}: {row[0]:,} / {row[1]:,} / {row[2]:,}{mark}")
 
     return (
-        f"{E_INFO} INFO (300 Agents vB1+ | Sniper@vB6->R:B1 | REAL {state.real_block_count} Blocks)\n"
+        f"{E_INFO} INFO (2,000 Agents vB1+ | Sniper@vB10->R:B1 | REAL {state.real_block_count} Blocks)\n"
         f"{E_GAME} Game: {game_label} | {E_ROBOT} {mode_str} | {E_SIGNAL} Sig: {sig_str}\n"
         f"{E_CHART} WR: {wr}% | {E_PIN} BetL{active_lvl} (SigL{state.current_level}) | Range: {state.range_label} | R:B{state.block_index + 1}\n"
         f"{E_TARGET} Bet Mode: {dir_label}\n"
@@ -1309,7 +1344,7 @@ def _maybe_flip_direction_on_next_block() -> str:
 def _sync_sniper_agent_vb_to_real_block() -> None:
     """
     When active sniper is running in REAL mode, maps REAL block_index (0 => R:B1, 1 => R:B2...)
-    directly to sniper agent's virtual block_index (5 => vB6, 6 => vB7, 7 => vB8...).
+    directly to sniper agent's virtual block_index (9 => vB10, 10 => vB11, 11 => vB12...).
     """
     if not state.sniper_active or state.sniper_agent_id is None:
         return
@@ -1411,7 +1446,7 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
         return
 
     # Advance active block on full range loss:
-    # e.g., vB6 / R:B1 lost -> next block is vB7 / R:B2 (and 5 wins on R:B2 / vB7 will reset & wait for next vB6 agent)
+    # e.g., vB10 / R:B1 lost -> next block is vB11 / R:B2 (and 5 wins on R:B2 / vB11 will reset & wait for next vB10 agent)
     next_r_idx = min(max_r_idx, state.block_index + 1)
     state.block_index = next_r_idx
     state.current_level = 1
@@ -1425,7 +1460,7 @@ async def _apply_loss_progression(app: Application, game_tag: str, prev_lvl: int
     await _send_bet_log(
         app,
         f"{E_WARN} [{game_tag}] Range {state.range_label} max (L{state.level_max}) lost!{flip_note} "
-        f"Advancing directly to R:B{state.block_index + 1}{vb_txt} (L1) | 5 wins here will reset & wait for next vB6 Agent.",
+        f"Advancing directly to R:B{state.block_index + 1}{vb_txt} (L1) | 5 wins here will reset & wait for next vB10 Agent.",
     )
 
 
@@ -1433,7 +1468,7 @@ def _record_block_win_and_check_reset(app_mode: str) -> Tuple[str, bool]:
     """
     Returns (message_note, completed_5_wins_cycle).
     When 5 wins are completed on the active REAL/Virtual block (e.g., REAL B2 / Virtual vB7),
-    resets Sniper & virtual agent back to vB1 and waits for the next agent reaching vB6.
+    resets Sniper & virtual agent back to vB1 and waits for the next agent reaching vB10.
     """
     state.block_wins_count += 1
     ag = state.get_agent(state.sniper_agent_id)
@@ -1445,7 +1480,7 @@ def _record_block_win_and_check_reset(app_mode: str) -> Tuple[str, bool]:
             state.block_armed_by_loss = False
         return (
             f"\n{E_WIN} {REQUIRED_WINS_TO_ADVANCE_OR_RESET} Wins on R:B{done_b}{vb_label} completed! "
-            f"Resetting & waiting for next Agent reaching vB6 (L1).",
+            f"Resetting & waiting for next Agent reaching vB10 (L1).",
             True,
         )
     return (
@@ -1460,7 +1495,7 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[
     Out-of-range signal results still move the agent's level, but do not count as
     normal block wins or create a money bet.
     """
-    newly_at_vb6: List[VirtualAgentState] = []
+    newly_at_vb10: List[VirtualAgentState] = []
     for ag in state.agents:
         if not ag.pending_issue or not _issue_matches(ag.pending_issue, latest_issue):
             continue
@@ -1487,7 +1522,7 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[
                     ag.win_streak_wait = 0
                     ag.pending_block_target = 0
                     if previous_block < SNIPER_TRIGGER_VBLOCK_INDEX <= ag.block_index:
-                        newly_at_vb6.append(ag)
+                        newly_at_vb10.append(ag)
             elif p_in_range:
                 ag.wins_in_block += 1
                 if ag.wins_in_block >= REQUIRED_WINS_TO_ADVANCE_OR_RESET:
@@ -1516,12 +1551,12 @@ def _update_virtual_agents_on_result(latest_issue: str, latest_bs: str) -> List[
                 else:
                     ag.level = max(1, next_level)
 
-    return newly_at_vb6
+    return newly_at_vb10
 
 
 async def _sync_sniper_with_virtual_agents(
     app: Application,
-    newly_at_vb6: List[VirtualAgentState],
+    newly_at_vb10: List[VirtualAgentState],
     short_issue: str,
 ) -> None:
     """REAL is a follower of one selected virtual agent.
@@ -1561,7 +1596,7 @@ async def _sync_sniper_with_virtual_agents(
         state.sniper_agent_id = chosen.agent_id
         state.sniper_origin_vb_idx = chosen.block_index
         state.sniper_last_vb_idx = chosen.block_index
-        state.block_index = 0  # Selection-time rebase: any vB6+ starts at REAL B1.
+        state.block_index = 0  # Selection-time rebase: any vB10+ starts at REAL B1.
         state.current_level = chosen.level
         state.rev_level = chosen.level
         state.block_wins_count = chosen.wins_in_block
@@ -1612,7 +1647,7 @@ async def _sync_sniper_with_virtual_agents(
 
 async def _settle_pending_if_resolved(app: Application, latest_issue: str, latest_bs: str) -> None:
     short_issue = latest_issue[-3:]
-    newly_at_vb6 = _update_virtual_agents_on_result(latest_issue, latest_bs)
+    newly_at_vb10 = _update_virtual_agents_on_result(latest_issue, latest_bs)
 
     sig_pending = state.pending_signal
     sig_won: Optional[bool] = None
@@ -1706,7 +1741,7 @@ async def _settle_pending_if_resolved(app: Application, latest_issue: str, lates
                 )
 
     if not completed_5w_reset:
-        await _sync_sniper_with_virtual_agents(app, newly_at_vb6, short_issue)
+        await _sync_sniper_with_virtual_agents(app, newly_at_vb10, short_issue)
 
     if sig_won is not None:
         await _check_auto_rebalance_10pct(app)
@@ -1791,7 +1826,7 @@ async def _process_new_issue(app: Application, items: List[Dict[str, Any]]) -> N
         return
 
     if state.mode == "REAL" and not state.sniper_active:
-        print(f"[WINGO_WAIT_SNIPER] next={short_next} waiting for agent reaching vB6", flush=True)
+        print(f"[WINGO_WAIT_SNIPER] next={short_next} waiting for agent reaching vB10", flush=True)
         return
 
     if not state.can_place_block_bet():
@@ -2308,7 +2343,7 @@ async def _toggle_real_block_count(update: Update, target_blocks: Optional[int] 
     if update.message:
         await update.message.reply_text(
             f"{E_BRICK} REAL Block Split set to {state.real_block_count} Blocks ({div_note}).\n"
-            f"Virtual Agents run uncapped vB1+ (Sniper triggers at vB6 -> R:B1).",
+            f"Virtual Agents run uncapped vB1+ (Sniper triggers at vB10 -> R:B1).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2319,7 +2354,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _close_submenus()
     if update.message:
         await update.message.reply_text(
-            f"{E_ROBOT} Bot Ready (WINGO 300 Agents vB1+ / Sniper@vB6->R:B1 / TRX Direct Bet).",
+            f"{E_ROBOT} Bot Ready (WINGO 2,000 Agents vB1+ / Sniper@vB10->R:B1 / TRX Direct Bet).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2390,7 +2425,7 @@ async def cmd_real(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     _close_submenus()
     if update.message:
         await update.message.reply_text(
-            f"Switched to REAL mode ({state.real_block_count} REAL Blocks | Sniper waits for Agent reaching vB6 -> R:B1).",
+            f"Switched to REAL mode ({state.real_block_count} REAL Blocks | Sniper waits for Agent reaching vB10 -> R:B1).",
             reply_markup=_reply_keyboard(),
         )
 
@@ -2494,7 +2529,7 @@ async def cmd_autobet_on(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if update.message:
         extra = ""
         if state.active_game == "WINGO" and state.mode == "REAL":
-            extra = " | Sniper selects any vB6+ agent -> R:B1 with copied Level/Win Count"
+            extra = " | Sniper selects any vB10+ agent -> R:B1 with copied Level/Win Count"
         elif state.active_game == "TRX":
             extra = " | Waiting for 1st WIN"
         await update.message.reply_text(
@@ -2667,7 +2702,7 @@ async def on_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif low.startswith("wingo"):
         state.active_game = "WINGO"
-        await update.message.reply_text(f"Active game: WINGO 30S ({TOTAL_AGENTS_COUNT} Agents | Sniper@vB6->R:B1 | TRX paused)", reply_markup=_reply_keyboard())
+        await update.message.reply_text(f"Active game: WINGO 30S ({TOTAL_AGENTS_COUNT} Agents | Sniper@vB10->R:B1 | TRX paused)", reply_markup=_reply_keyboard())
     elif low.startswith("trx"):
         state.active_game = "TRX"
         conn_note = "Connected" if state.telethon_connected else "Connecting..."
